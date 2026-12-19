@@ -25,10 +25,14 @@ def main():
             editor.send(b"\x1b<\x1bf\x1bf\x1bOP")
             editor.expect("Hover", 10)
             editor.expect("Nat.succ (n : Nat)", 10)
+            editor.send(b"\x07\x05\x1bb\x0bpred\x1bb\x1bOP")
+            editor.wait(lambda: any("Nat.pred" in line and "│" in line
+                                    for line in editor.screen.splitlines()), "Nat.pred hover", 10)
+            editor.saved(path, b"#check Nat.pred\n#check notARealIdentifier\n")
             editor.send(b"\x07\x1b>\x1b[19~")
-            editor.expect("issue")
+            editor.expect("issue", 10)
             editor.quit()
-    print("Lean 4 stdio server, diagnostics and Nat.succ hover passed")
+    print("Lean 4 stdio server, diagnostics, Nat.succ and edited Nat.pred hovers passed")
 
 
 if __name__ == "__main__":

@@ -20,7 +20,7 @@ cd quill
 ./dev run --init extensions/outline.jhp notes.org
 ```
 
-1. When **Outline** appears, press **Ctrl+c**, release both keys, then press
+1. When `C-c a  Add` appears, press **Ctrl+c**, release both keys, then press
    **a**. Enter a task title and press Enter.
 2. Press **F6** to cycle through TODO, DOING, DONE and an unmarked heading.
    `C-c t` works in any buffer. F6 is bound only in `.org` files.
@@ -86,7 +86,9 @@ Press **F3** followed by a key sequence to inspect the active binding.
 | Quit | `C-q` or `C-x C-c` |
 
 Use the arrows or `C-n` / `C-p` to move through a menu. `C-u` clears a
-prompt. `M-x restart-lsp` restarts the configured server.
+prompt. PageUp and PageDown scroll long hover results. `C-g` dismisses them.
+`M-x restart-lsp` restarts the configured server even when its input pipe
+and request queue are full.
 
 ## How work is divided
 

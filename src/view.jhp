@@ -249,30 +249,84 @@ fn panel(e: *Editor, f: *ui.Frame) {
     }
 }
 
-fn hover(e: *Editor, f: *ui.Frame) {
-    let text = e.popup.text
-    let w = txt.min(f.cols - 2, 78)
-    let limit = txt.min(f.rows - 5, 9)
-    if limit < 1 || w < 12 { return }
+struct HoverLine { text: *u8, bytes: i64, code: bool }
+
+// Flow at glyph boundaries, preferring spaces in prose. Keep a large
+// server response from doing unbounded work in a terminal frame.
+fn wrap_hover(info: *ch.Message, out: *HoverLine, width: i64) -> i64 {
+    let s = info.text
+    var count = 0
     var p = 0
-    var lines = 1
-    while text[p] != 0 && lines < limit {
-        if text[p] == 10 { lines += 1 }
-        p += 1
+    var code = false
+    while p < 32768 && s[p] != 0 && count < 1024 {
+        let start = p
+        while p < 32768 && s[p] != 0 && s[p] != 10 { p += 1 }
+        var end = p
+        if end > start && s[end - 1] == 13 { end -= 1 }
+        if s[p] == 10 { p += 1 }
+        if info.markdown && end - start >= 3 && txt.starts(s + start, "```") {
+            code = !code
+            continue
+        }
+        if info.markdown && !code && end - start == 3 &&
+            (txt.starts(s + start, "***") || txt.starts(s + start, "---")) { end = start }
+        var at = start
+        if at == end && count > 0 && out[count - 1].bytes > 0 {
+            out[count].text = ""
+            count += 1
+        }
+        while at < end && count < 1024 {
+            var next = at
+            var space = -1
+            var cells = 0
+            while next < end {
+                let g = ui.glyph(s + next, end - next)
+                if cells + g.cells > width { break }
+                if s[next] == 32 { space = next }
+                next += g.bytes
+                cells += g.cells
+            }
+            if !code && next < end && s[next] != 32 && space > at { next = space }
+            out[count].text = s + at
+            out[count].bytes = next - at
+            out[count].code = code
+            count += 1
+            at = next
+            if !code { while at < end && s[at] == 32 { at += 1 } }
+        }
     }
+    if count > 0 && out[count - 1].bytes == 0 { count -= 1 }
+    if count == 0 {
+        out[0].text = "No hover information"
+        out[0].bytes = length(out[0].text)
+        return 1
+    }
+    count
+}
+
+fn hover(e: *Editor, f: *ui.Frame) {
+    let w = txt.min(f.cols - 2, 78)
+    let limit = txt.min(f.rows - 5, txt.min(16, f.rows / 2))
+    if limit < 1 || w < 12 { return }
+    let rows = alloc(e.tmp, size_of(HoverLine) * 1024) as *HoverLine
+    let count = wrap_hover(e.popup, rows, w - 4)
+    let lines = txt.min(count, limit)
+    e.hover_max = count - lines
+    e.hover_step = txt.max(1, lines - 1)
+    e.hover_top = txt.min(e.hover_top, e.hover_max)
     let x = (f.cols - w) / 2
     let y = if f.cursor_y > f.rows / 2 { 1 } else { f.rows - lines - 4 }
     ui.fill(f, x, y, w, lines + 2, ink(INK, FLOAT))
     ui.box(f, x, y, w, lines + 2, ink(DIM, FLOAT))
     ui.text(f, x + 2, y, " Hover ", bold(MINT, FLOAT))
-    p = 0
+    if e.hover_max > 0 && w >= 33 {
+        right(f, x + w - 2, y, " PageUp / PageDown ", ink(QUIET, FLOAT))
+    }
     var i = 0
     while i < lines {
-        let start = p
-        while text[p] != 0 && text[p] != 10 { p += 1 }
-        ui.write(f, x + 2, y + i + 1, w - 4, text + start, p - start, ink(INK, FLOAT))
-        if text[p] == 0 { break }
-        p += 1
+        let row = &rows[e.hover_top + i]
+        let style = if row.code { bold(MINT, FLOAT) } else { ink(INK, FLOAT) }
+        ui.write(f, x + 2, y + i + 1, w - 4, row.text, row.bytes, style)
         i += 1
     }
 }

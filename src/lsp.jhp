@@ -169,7 +169,9 @@ fn handle(c: *Client, m: *ch.Message, value: *j.Value) -> i64 {
             m.text = j.field(error, "message")
         } else if c.request == ch.HOVER {
             m.kind = ch.INFO
-            m.text = information(m.mem, j.get(result, "contents"))
+            let contents = j.get(result, "contents")
+            m.markdown = equal(j.field(contents, "kind"), "markdown")
+            m.text = information(m.mem, contents)
         } else {
             m.kind = ch.SUGGEST
             m.value = result
@@ -261,28 +263,38 @@ pub fn worker(s: *ch.Service) {
     c.bytes = alloc(mem, 16384)
     c.tmp = arena()
     connect(&c)
+    var next: *ch.Message = null
     while !ch.stopping(s) {
         reset_arena(c.tmp)
+        // Check for restart after receiving a job so that a new
+        // session's first snapshot cannot be sent to the old server.
+        if next == null { next = ch.receive(&s.jobs) }
+        let epoch = ch.requested(s)
+        if epoch != s.running {
+            disconnect(&c, true)
+            s.running = epoch
+            connect(&c)
+        }
+        if next != null && next.epoch != s.running {
+            ch.discard(next)
+            next = null
+            continue
+        }
         let p = c.child
-        if p == null || (c.ready && p.tx.len < 1048576) {
-            let job = ch.receive(&s.jobs)
-            if job != null {
-                if job.kind == ch.RESTART {
-                    disconnect(&c, true)
-                    connect(&c)
-                    ch.discard(job)
-                } else if p == null {
-                    if job.kind == ch.HOVER || job.kind == ch.COMPLETE {
-                        ch.notice(s, "No language server. Start Quill with --lsp PROGRAM")
-                    }
-                    ch.discard(job)
-                } else if !submit(&c, job) {
-                    ch.discard(job)
-                    disconnect(&c, false)
-                    ch.status(s, "LSP message too large")
+        if next != null && (p == null || (c.ready && p.tx.len < 1048576)) {
+            let job = next
+            next = null
+            if p == null {
+                if job.kind == ch.HOVER || job.kind == ch.COMPLETE {
+                    ch.notice(s, "No language server. Start Quill with --lsp PROGRAM")
                 }
-                continue
+                ch.discard(job)
+            } else if !submit(&c, job) {
+                ch.discard(job)
+                disconnect(&c, false)
+                ch.status(s, "LSP message too large")
             }
+            continue
         }
         var timeout = -1
         if p != null && (!c.ready || c.query != 0) { timeout = 100 }
@@ -299,6 +311,7 @@ pub fn worker(s: *ch.Service) {
             }
         }
     }
+    if next != null { ch.discard(next) }
     disconnect(&c, true)
     release(c.tmp)
     release(mem)

@@ -106,7 +106,14 @@ while True:
     elif method == "textDocument/hover":
         assert params["textDocument"]["uri"] == uri
         gate("hover")
-        send(id=request["id"], result={"contents": dict(kind="plaintext", value="Symbol at " + str(params["position"]["character"]))})
+        info = "Symbol at " + str(params["position"]["character"])
+        if root and (root / "pages").exists():
+            info = "```jihoop\n" + info + "\n```\n***\n" + ("한글 문서 " * 22) + "첫 문단 끝"
+            info += "\n" + "\n".join(f"Line {n}" for n in range(14)) + "\n마지막 문단"
+            contents = dict(kind="markdown", value=info)
+        else:
+            contents = dict(kind="plaintext", value=info)
+        send(id=request["id"], result={"contents": contents})
     elif method == "textDocument/completion":
         send(id=request["id"], result={"items": [{"label": "exampleName", "kind": 6}]})
     elif method == "textDocument/didClose":

@@ -247,7 +247,17 @@ def server(tmp):
         e.send(b"\x1b[19~")
         e.expect("Current diagnostic")
         assert "Stale diagnostic" not in e.screen and "Symbol at 5" not in e.screen
+        (tmp / "pages").touch()
         e.send(b"\x05\x1bOP")
+        e.expect("Symbol at 6")
+        def prose():
+            return "".join(line.split("│")[1].replace(" ", "")
+                           for line in e.screen.splitlines() if "│" in line)
+        e.wait(lambda: "한글문서" * 22 + "첫문단끝" in prose(), "all wrapped Korean words")
+        assert "```" not in e.screen and "마지막 문단" not in e.screen
+        e.send(b"\x1b[6~")
+        e.expect("마지막 문단")
+        e.send(b"\x1b[5~")
         e.expect("Symbol at 6")
         e.send(b"\x1b/")
         e.expect("exampleName")
@@ -257,6 +267,39 @@ def server(tmp):
     assert recorded("shutdown") and recorded("exit"), log.read_text()
     print(f"{threads} threads. Keystroke, screen feedback and save while blocked in initialize "
           f"{init_ms:.1f} ms, hover {hover_ms:.1f} ms. Diagnostics, completion and shutdown passed")
+
+
+def restart(tmp):
+    root = tmp / "restart"
+    root.mkdir()
+    path = root / "long.jhp"
+    original = b"x" * (1024 * 1024 + 1)
+    path.write_bytes(original)
+    log = root / "events"
+    gate = root / "read"
+    gate.touch()
+
+    def occurrences(event):
+        return log.read_text().splitlines().count(event) if log.exists() else 0
+
+    with Editor(PROGRAM, "--no-init", "--lsp", sys.executable, "--lsp-arg", SERVER,
+                "--lsp-arg", root, path) as e:
+        e.wait(lambda: occurrences("blocked read") == 1, "first server blocked")
+        e.send(b"\x05Y")
+        e.expect("1:1048579")
+        e.send(b"\x1bOP" * 40)
+        e.expect("Language queue is busy")
+        e.command("restart-lsp")
+        e.wait(lambda: occurrences("blocked read") == 2, "restart past full queue and pipe", 3)
+        gate.unlink()
+        e.wait(lambda: occurrences("textDocument/didOpen") == 1, "reopened after restart")
+        e.send(b"\x1bOP")
+        e.expect("Symbol at 1048578")
+        assert occurrences("textDocument/hover") == 1
+        e.saved(path, original + b"Y")
+        e.wait(lambda: occurrences("textDocument/didSave") == 1, "latest document saved")
+        e.quit()
+    print("Restart bypassed a full queue and pipe, resynced the long line and dropped old hover requests")
 
 
 def pressure(tmp):
@@ -321,5 +364,6 @@ if __name__ == "__main__":
         cancellation(root)
         examples(root)
         server(root)
+        restart(root)
         pressure(root)
         check_buffer(root)

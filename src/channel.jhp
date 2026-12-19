@@ -66,10 +66,12 @@ pub struct Message {
     point: i64
     mark: i64
     generation: i64
+    epoch: i64
     intent: i64
     choice: i64
     name: *u8
     text: *u8
+    markdown: bool
     value: *Value
     commands: *Map
     symbols: *Symbol
@@ -122,6 +124,8 @@ pub struct Service {
     config: *Config
     wake: i64
     stop: i64
+    requested: i64
+    running: i64
     jobs: Queue
     results: Queue
 }
@@ -163,12 +167,14 @@ pub fn discard(m: *Message) {
 
 // The UI never waits for a worker, even when its queue is full.
 pub fn submit(s: *Service, m: *Message) -> bool {
+    m.epoch = load_acquire(&s.requested)
     if !send(&s.jobs, m) { discard(m); return false }
     signal(s.wake)
     true
 }
 
 pub fn deliver(s: *Service, m: *Message) {
+    m.epoch = s.running
     // Backpressure belongs on the worker. Never drop an activation or
     // let a full result queue prevent shutdown.
     while !send(&s.results, m) {
@@ -204,6 +210,15 @@ pub fn stop(s: *Service) {
     store_release(&s.stop, 1)
     signal(s.wake)
 }
+
+// Only the UI changes requested. The worker alone changes running.
+// This control path stays available even if all job slots are occupied.
+pub fn restart(s: *Service) {
+    store_release(&s.requested, load_acquire(&s.requested) + 1)
+    signal(s.wake)
+}
+
+pub fn requested(s: *Service) -> i64 { load_acquire(&s.requested) }
 
 fn empty(q: *Queue) {
     var m = receive(q)

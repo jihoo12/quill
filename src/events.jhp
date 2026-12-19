@@ -29,6 +29,8 @@ fn receive(e: *Editor, m: *ch.Message) -> bool {
         if m.kind == ch.INFO {
             drop(&e.popup)
             e.popup = m
+            e.hover_top = 0
+            e.hover_max = 0
             e.until = 0
             return true
         }
@@ -52,7 +54,7 @@ fn drain(e: *Editor, s: *ch.Service) {
         let m = ch.receive(&s.results)
         if m == null { break }
         e.redraw = true
-        if !receive(e, m) { release(m.mem) }
+        if m.epoch != ch.requested(s) || !receive(e, m) { release(m.mem) }
         count += 1
     }
     // An eventfd read can consume more notifications than this batch.
@@ -140,6 +142,12 @@ fn handle(e: *Editor, k: *ui.Key) {
     if k.code == ui.PASTE_END { paste(e); return }
     if k.code == ui.ESCAPE || (k.mods == ui.CTRL && k.code == 103) { cancel(e); return }
     if e.mode != 0 { query_key(e, k); return }
+    if e.popup != null && e.popup.kind == ch.INFO && e.hover_max > 0 &&
+        (k.code == ui.PAGE_UP || k.code == ui.PAGE_DOWN) {
+        let delta = if k.code == ui.PAGE_UP { -e.hover_step } else { e.hover_step }
+        e.hover_top = txt.clamp(e.hover_top + delta, 0, e.hover_max)
+        return
+    }
     drop(&e.popup)
     e.until = 0
     let key = cmd.key_name(e.tmp, k)

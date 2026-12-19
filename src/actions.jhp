@@ -95,16 +95,21 @@ fn diagnostic(e: *Editor) {
 
 fn language_action(e: *Editor, kind: i64) {
     if e.config.server == null { notify(e, "Start Quill with --lsp PROGRAM"); return }
+    if kind == ch.RESTART {
+        ch.restart(&e.language)
+        if e.report != null && e.report.kind == ch.DIAGNOSTICS { drop(&e.report) }
+        e.status = "LSP restarting"
+        e.lsp_rev = 0
+        sync(e, ch.SYNC)
+        return
+    }
     let job = ch.snapshot(kind, e.current)
     job.intent = e.intent
     if !ch.submit(&e.language, job) {
         notify(e, "Language queue is busy")
         return
     }
-    if kind == ch.RESTART {
-        e.lsp_rev = 0
-        sync(e, ch.SYNC)
-    } else { notify(e, "Waiting for language server…") }
+    notify(e, "Waiting for language server…")
 }
 
 fn execute(e: *Editor, name: *u8) {

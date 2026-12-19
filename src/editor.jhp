@@ -28,6 +28,9 @@ struct Editor {
     outline: *ch.Message
     report: *ch.Message
     popup: *ch.Message
+    hover_top: i64
+    hover_max: i64
+    hover_step: i64
     status: *u8
     sync_at: i64
     index_rev: i64
