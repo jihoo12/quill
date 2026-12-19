@@ -1,0 +1,103 @@
+// Run with: out/quill --init extensions/outline.jhp notes.org
+import "../extension.jhp" as q
+import "@std/arena.jhp" { join, substring }
+import "@std/bytes.jhp" { equal, length }
+
+fn starts(s: *u8, prefix: *u8) -> bool {
+    var i = 0
+    while prefix[i] != 0 {
+        if s[i] != prefix[i] { return false }
+        i += 1
+    }
+    true
+}
+
+fn cycle(e: *q.Editor) {
+    var p = q.line_start(e)
+    while e.text[p] == '*' || e.text[p] == '#' { p += 1 }
+    while e.text[p] == ' ' || e.text[p] == 9 { p += 1 }
+    if starts(e.text + p, "TODO ") { q.replace(e, p, p + 5, "DOING ") }
+    else if starts(e.text + p, "DOING ") { q.replace(e, p, p + 6, "DONE ") }
+    else if starts(e.text + p, "DONE ") { q.replace(e, p, p + 5, "") }
+    else { q.replace(e, p, p, "TODO ") }
+}
+
+fn heading(e: *q.Editor) {
+    var p = q.line_end(e)
+    while p < e.size {
+        if e.text[p] == 10 && (e.text[p + 1] == '*' || e.text[p + 1] == '#') {
+            q.move(e, p + 1)
+            return
+        }
+        p += 1
+    }
+    q.message(e, "No following heading")
+}
+
+fn duplicate(e: *q.Editor) {
+    let start = q.line_start(e)
+    let end = q.line_end(e)
+    let line = substring(e.mem, e.text + start, end - start)
+    q.replace(e, end, end, join(e.mem, q.newline(e), line))
+}
+
+fn add_task(e: *q.Editor) {
+    if e.answer == null { q.ask(e, "New task"); return }
+    if e.answer[0] == 0 { q.done(e); return }
+    let begin = q.line_start(e)
+    let end = q.line_end(e)
+    var p = begin
+    while e.text[p] == '*' || e.text[p] == '#' { p += 1 }
+    var level = if equal(e.language, "markdown") { "#" } else { "*" }
+    if p > begin { level = substring(e.mem, e.text + begin, p - begin) }
+    let prefix = if begin == end { level } else { join(e.mem, q.newline(e), level) }
+    q.replace(e, end, end, join(e.mem, prefix, join(e.mem, " TODO ", e.answer)))
+}
+
+fn tasks(e: *q.Editor) {
+    if e.answer != null { q.move(e, e.choice); return }
+    var p = 0
+    var count = 0
+    while p < e.size && count < 1024 {
+        let begin = p
+        while e.text[p] == '*' || e.text[p] == '#' { p += 1 }
+        while e.text[p] == ' ' || e.text[p] == 9 { p += 1 }
+        let start = p
+        while p < e.size && e.text[p] != 10 { p += 1 }
+        if starts(e.text + start, "TODO ") || starts(e.text + start, "DOING ") {
+            var end = p
+            if e.text[end - 1] == 13 { end -= 1 }
+            if end > start + 256 {
+                end = start + 256
+                while (e.text[end] & 192) == 128 { end -= 1 }
+            }
+            let title = substring(e.mem, e.text + start, end - start)
+            q.option(e, begin, title, "Enter to jump to this task")
+            count += 1
+        }
+        p += 1
+    }
+    if count == 0 { q.message(e, "No open tasks") }
+    else { q.choose(e, "Open tasks") }
+}
+
+fn main() {
+    let e = q.editor()
+    q.command(e, "cycle-task", "C-c t", "Cycle TODO, DOING, DONE and unmarked")
+    q.command(e, "add-task", "C-c a", "Create a task at this level")
+    q.command(e, "list-tasks", "C-c l", "Find a TODO or DOING task in this buffer")
+    q.command(e, "next-heading", "C-c n", "Move to the next outline heading")
+    q.command(e, "duplicate-line", "C-c d", "Copy the current line below itself")
+    q.command(e, "outline-help", "", "Show the outline keys")
+    q.hook(e, "after-open", "outline-help")
+    q.bind_for(e, "org", "F6", "cycle-task")
+    if !q.ready(e) { return }
+    while q.next(e) {
+        if equal(e.command, "cycle-task") { cycle(e) }
+        else if equal(e.command, "add-task") { add_task(e) }
+        else if equal(e.command, "list-tasks") { tasks(e) }
+        else if equal(e.command, "next-heading") { heading(e) }
+        else if equal(e.command, "duplicate-line") { duplicate(e) }
+        else { q.message(e, "Outline   C-c t  Task    C-c a  Add    C-c l  List    C-c n  Next heading") }
+    }
+}

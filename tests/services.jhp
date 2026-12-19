@@ -1,0 +1,54 @@
+import "@std/arena.jhp" { arena, alloc, release, substring }
+import "@std/bytes.jhp" { equal }
+import "@libjihoop/linux.jhp" { os_poll }
+import "@tui/tui.jhp" as ui
+import "../src/extensions.jhp" as extensions
+import "../src/channel.jhp" as ch
+import "../src/document.jhp" as doc
+import "../src/commands.jhp" as cmd
+import "../src/json.jhp" as json
+
+fn wait(s: *ch.Service) -> *ch.Message {
+    let end = ui.millis() + 5000
+    while ui.millis() < end {
+        let m = ch.receive(&s.results)
+        if m != null { return m }
+        os_poll(null, 0, 2)
+    }
+    null
+}
+
+fn main(argc: i64, argv: **u8) -> i64 {
+    let a = arena()
+    var service = zeroed(ch.Service)
+    var config = zeroed(ch.Config)
+    var t = zeroed(ui.Session)
+    config.env = argv + argc + 1
+    config.term = &t
+    config.compiler = argv[1]
+    config.init = "extensions/outline.jhp"
+    if !ch.start(a, &service, &config, extensions.worker) { return 1 }
+    if !ch.submit(&service, ch.message(ch.RELOAD)) { return 2 }
+    let next = wait(&service)
+    if next == null || next.kind != ch.REGISTER { return 3 }
+    if cmd.lookup(next.commands, "F6") != null { return 4 }
+    let d = doc.create(a, "test.org", "* TODO work", 11)
+    next.commands.language = d.language
+    if !equal(cmd.lookup(next.commands, "F6"), "cycle-task") { return 9 }
+    if !equal(cmd.shortcut(next.commands, "cycle-task"), "F6") { return 10 }
+    next.commands.language = "markdown"
+    if !equal(cmd.shortcut(next.commands, "cycle-task"), "C-c t") { return 11 }
+    let job = ch.snapshot(ch.INVOKE, d)
+    job.generation = next.generation
+    job.name = "cycle-task"
+    if !ch.submit(&service, job) { return 5 }
+    let response = wait(&service)
+    if response == null || response.kind != ch.EFFECT { return 6 }
+    if !equal(json.field(response.value, "text"), "DOING ") { return 7 }
+    ch.stop(&service)
+    if !ch.join(&service) { return 8 }
+    release(next.mem)
+    release(response.mem)
+    release(a)
+    0
+}

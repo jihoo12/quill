@@ -1,0 +1,28 @@
+// The PTY test withholds the gate until a later edit has been saved.
+import "../extension.jhp" as q
+import "@std/arena.jhp" { join }
+import "@libjihoop/linux.jhp" { os_open, os_close, os_create_private, os_poll }
+
+fn main() {
+    let e = q.editor()
+    q.command(e, "pause", "C-c p", "Test delayed edits")
+    q.command(e, "hello", "", "Test startup")
+    q.hook(e, "after-open", "hello")
+    if !q.ready(e) { return }
+    while q.next(e) {
+        if e.command[0] == 'h' {
+            q.message(e, "Test extension ready")
+            continue
+        }
+        let gate = join(e.mem, e.path, ".gate")
+        let mark = os_create_private(join(e.mem, e.path, ".waiting"))
+        if mark >= 0 { os_close(mark) }
+        while true {
+            let fd = os_open(gate)
+            if fd < 0 { break }
+            os_close(fd)
+            os_poll(null, 0, 10)
+        }
+        q.insert(e, "LATE")
+    }
+}

@@ -1,0 +1,185 @@
+import "@std/arena.jhp" { Arena, Buffer, alloc, arena, buffer, append, reserve, release, reset_arena, join, substring }
+import "@std/bytes.jhp" { length, equal }
+import "@std/io.jhp" { put, println }
+import "@libjihoop/linux.jhp" { os_stat, os_close }
+import "@tui/tui.jhp" as ui
+import "history.jhp" as hist
+import "document.jhp" as doc
+import "text.jhp" as txt
+import "rope.jhp" as rope
+import "files.jhp" as files
+import "commands.jhp" as cmd
+import "channel.jhp" as ch
+import "extensions.jhp" as extensions
+import "process.jhp" as proc
+import "protocol.jhp" as rpc
+import "analysis.jhp" as analysis
+import "json.jhp" as json
+import "lsp.jhp" as lsp
+
+include "editor.jhp"
+include "actions.jhp"
+include "menu.jhp"
+include "events.jhp"
+include "view.jhp"
+
+fn usage(fd: i64) {
+    put(fd, `Quill 0.1.0  ·  terminal editor for jihoop
+
+Usage   quill [options] [--] [FILE ...]
+        quill --help | --version
+
+  --init FILE        Run a trusted jihoop extension instead of the user init
+  --no-init          Skip the user init file
+  --lsp PROGRAM      Use a language server over stdio
+  --lsp-arg ARG      Append one argument to the server command (repeatable)
+  --language ID      Override the language ID inferred from each file
+
+C-x C-f  Open     C-x C-s  Save       C-s  Find    C-q  Quit
+M-x      Command  C-c r    Reload     M-i  Symbols F1   Hover
+`)
+}
+
+fn parse(e: *Editor, argc: i64, argv: **u8) -> i64 {
+    let config = &e.config
+    config.cwd = files.cwd(e.mem)
+    if config.cwd == null { put(2, "Cannot find working directory\n"); return -1 }
+    config.env = argv + argc + 1
+    config.term = &e.term
+    config.compiler = txt.env(config.env, "JIHOOP=")
+    if config.compiler[0] == 0 { config.compiler = "jihoop" }
+    var config_dir = txt.env(config.env, "XDG_CONFIG_HOME=")
+    let home = txt.env(config.env, "HOME=")
+    if config_dir[0] != '/' && home[0] == '/' { config_dir = join(e.mem, home, "/.config") }
+    var user_init = true
+    let server = proc.args(e.mem, argc)
+    var args = 1
+    var options = true
+    var i = 1
+    while i < argc {
+        let arg = argv[i]
+        i += 1
+        if options && equal(arg, "--") { options = false; continue }
+        if options && arg[0] == '-' {
+            if equal(arg, "--help") || equal(arg, "-h") { usage(1); return 0 }
+            if equal(arg, "--version") { println("quill 0.1.0"); return 0 }
+            if equal(arg, "--no-init") { config.init = null; user_init = false; continue }
+            if i == argc { usage(2); return -1 }
+            let value = argv[i]
+            i += 1
+            if equal(arg, "--init") { config.init = txt.resolve(e.mem, value, config.cwd) }
+            else if equal(arg, "--lsp") { server[0] = value; config.server = server }
+            else if equal(arg, "--lsp-arg") { server[args] = value; args += 1 }
+            else if equal(arg, "--language") { config.language = value }
+            else { usage(2); return -1 }
+        } else {
+            let path = txt.resolve(e.tmp, arg, config.cwd)
+            if find_path(e, path) == null {
+                var d: *doc.Doc = null
+                let err = files.load(e.mem, path, &d)
+                if err != null {
+                    put(2, "quill: "); put(2, err); put(2, "\n")
+                    return -1
+                }
+                append_doc(e, d)
+            }
+        }
+    }
+    if (args > 1 || config.language != null) && config.server == null {
+        put(2, "quill: --lsp-arg and --language require --lsp\n")
+        return -1
+    }
+    if user_init && config.init == null && config_dir[0] == '/' {
+        let init = join(e.mem, config_dir, "/quill/init.jhp")
+        let fields = alloc(e.tmp, 160) as *i64
+        if os_stat(init, fields, 0) == 0 && (fields[3] & 0xf000) == 0x8000 { config.init = init }
+    }
+    if e.first == null { append_doc(e, doc.create(e.mem, "", "", 0)) }
+    e.current = e.first
+    1
+}
+
+fn workers(e: *Editor) -> bool {
+    if !ch.start(e.mem, &e.index, &e.config, analysis.worker) { return false }
+    if !ch.start(e.mem, &e.language, &e.config, lsp.worker) {
+        ch.stop(&e.index)
+        ch.join(&e.index)
+        return false
+    }
+    if !ch.start(e.mem, &e.extension, &e.config, extensions.worker) {
+        ch.stop(&e.index)
+        ch.stop(&e.language)
+        ch.join(&e.index)
+        ch.join(&e.language)
+        return false
+    }
+    true
+}
+
+fn run(e: *Editor) -> bool {
+    e.config.ui_wake = ch.event()
+    if e.config.ui_wake < 0 || !workers(e) { return false }
+    if e.config.init != null { ch.submit(&e.extension, ch.message(ch.RELOAD)) }
+    activate(e, e.current)
+    var success = true
+    var key = zeroed(ui.Key)
+    while !e.quit {
+        reset_arena(e.tmp)
+        collect(e)
+        hist.reclaim(&e.retired)
+        if e.quit { break }
+        let now = ui.millis()
+        if e.sync_at > 0 && now >= e.sync_at { sync(e, ch.SYNC) }
+        if e.until > 0 && now >= e.until { e.until = 0; e.danger = 0; e.redraw = true }
+        var wait = -1
+        if e.until > 0 { wait = e.until - now }
+        if e.sync_at > 0 && (wait < 0 || e.sync_at - now < wait) { wait = e.sync_at - now }
+        if e.more { wait = 0 }
+        if e.redraw {
+            if !draw(e) { success = false; break }
+            e.redraw = false
+        }
+        var i = 0
+        while i < 256 && !e.quit {
+            let result = ui.read_event(&e.term, if i == 0 { wait } else { 0 }, e.config.ui_wake, &key)
+            if result == 0 { break }
+            if result < 0 { e.quit = true; success = false; break }
+            if key.code == ui.WAKE { ch.consume_signal(e.config.ui_wake); break }
+            reset_arena(e.tmp)
+            handle(e, &key)
+            i += 1
+        }
+    }
+    ch.stop(&e.index)
+    ch.stop(&e.extension)
+    ch.stop(&e.language)
+    if !ch.join(&e.index) { success = false }
+    if !ch.join(&e.extension) { success = false }
+    if !ch.join(&e.language) { success = false }
+    os_close(e.config.ui_wake)
+    success
+}
+
+fn main(argc: i64, argv: **u8) -> i64 {
+    var e = zeroed(Editor)
+    e.mem = arena()
+    e.tmp = arena()
+    let result = parse(&e, argc, argv)
+    if result < 0 { return 2 }
+    if result == 0 { return 0 }
+    if !ui.open(&e.term) {
+        put(2, "quill: open in an interactive terminal\n")
+        return 1
+    }
+    ui.init(&e.display)
+    init_editor(&e)
+    let success = run(&e)
+    let restored = ui.close(&e.term)
+    ui.destroy(&e.display)
+    if !success || !restored {
+        put(2, "quill: could not complete the terminal session\n")
+        return 1
+    }
+    if e.lost { put(2, "quill: terminal closed with unsaved changes\n"); return 1 }
+    0
+}

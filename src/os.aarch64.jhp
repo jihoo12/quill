@@ -1,0 +1,13 @@
+// Linux AArch64
+pub const PIPE: i64 = 59
+pub const FCNTL: i64 = 25
+pub const SETPGID: i64 = 154
+pub const KILL: i64 = 129
+pub const EXEC: i64 = 221
+pub const WAKE: i64 = 19
+pub const FSYNC: i64 = 82
+pub const CHMOD: i64 = 52
+pub const CWD: i64 = 17
+pub const RENAME: i64 = 276
+pub const ACCESS: i64 = 48
+pub const LINK_SHIFT: i64 = 32

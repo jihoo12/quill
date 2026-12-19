@@ -1,0 +1,6 @@
+package "quill" {
+    version "0.1.0"
+    entry "src/main.jhp"
+}
+
+dep tui git "https://github.com/jihoop-lang/tui.git" branch "main"

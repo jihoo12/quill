@@ -1,0 +1,116 @@
+import "@std/arena.jhp" { alloc, arena, buffer, append, reset_arena, release }
+import "@std/bytes.jhp" { equal, length }
+import "../src/rope.jhp" as r
+import "../src/history.jhp" as history
+import "../src/document.jhp" as doc
+import "../src/protocol.jhp" as rpc
+
+fn valid(n: *r.Node) -> bool {
+    if n == null { return true }
+    if n.data != null { return n.height == 1 && n.size > 0 && n.size <= 2048 }
+    let x = n.left
+    let y = n.right
+    if x == null || y == null || x.height > y.height + 1 || y.height > x.height + 1 { return false }
+    let h = if x.height >= y.height { x.height } else { y.height }
+    n.height == h + 1 && n.size == x.size + y.size && n.breaks == x.breaks + y.breaks &&
+        valid(x) && valid(y)
+}
+
+fn random(state: *i64, bound: i64) -> i64 {
+    *state = (*state * 1103515245 + 12345) & 0x7fffffff
+    *state % bound
+}
+
+fn main() -> i64 {
+    let a = arena()
+    let scratch = arena()
+    let initial = alloc(a, 8193)
+    var j = 0
+    while j < 8192 {
+        initial[j] = 65
+        j += 1
+    }
+    let first = r.build(a, initial, 8192)
+    var root = first
+    var model = initial
+    var len = 8192
+    var state = 42
+    j = 0
+    while j < 2000 {
+        reset_arena(scratch)
+        let p = random(&state, len + 1)
+        let take = random(&state, if len - p < 28 { len - p + 1 } else { 29 })
+        let part = "hello\nnew line\n1234567890 abcdefghij"
+        let count = random(&state, length(part) + 1)
+        let before = root
+        root = r.splice(a, root, p, p + take, part, count)
+        let change = rpc.difference(before, root)
+        // Repeated bytes can shift a minimal edit rightwards.
+        if change.start < p || change.old_end - change.start > take ||
+            change.end - change.start > count { return 18 }
+        let data = r.slice(scratch, root, change.start, change.end)
+        let replay = r.splice(scratch, before, change.start, change.old_end, data, change.end - change.start)
+        if !equal(r.slice(scratch, replay, 0, r.size(replay)), r.slice(scratch, root, 0, r.size(root))) {
+            return 19
+        }
+        let b = buffer(a)
+        append(b, model, p)
+        append(b, part, count)
+        append(b, model + p + take, len - p - take)
+        model = b.data
+        len = b.len
+        if !valid(root) || r.size(root) != len { return 1 }
+        let result = r.slice(scratch, root, 0, len)
+        var i = 0
+        var row = 0
+        var last = 0
+        while i < len {
+            if model[i] != result[i] { return 2 }
+            if i == p && (r.line(root, p) != row || r.start(root, row) != last) { return 3 }
+            if model[i] == 10 { row += 1; last = i + 1 }
+            i += 1
+        }
+        if row != r.breaks(root) || r.start(root, row) != last { return 4 }
+        j += 1
+    }
+    if !equal(r.slice(scratch, first, 0, 8192), initial) { return 5 }
+    let s = "한é\r\n🐇\n"
+    let d = doc.create(a, "a.jhp", s, length(s))
+    if doc.after(a, d) != 3 { return 6 }
+    doc.set_point(d, 3)
+    if doc.after(a, d) != 6 { return 7 }
+    doc.vertical(a, d, 1)
+    if d.point != 12 || doc.before(a, d) != 8 { return 8 }
+    if !doc.edit(d, 6, 8, "!", 1, false) || doc.edit(d, 1, 4, "", 0, false) { return 9 }
+    if !doc.history(d, false) || doc.dirty(d) || d.rev != 3 { return 10 }
+    if !doc.history(d, true) || !doc.dirty(d) || d.rev != 4 { return 11 }
+    let old = d.root
+    let pin = history.pin(d.store)
+    let pin2 = history.pin(d.store)
+    d.store.edits = 8192
+    var retired: *history.Store = null
+    doc.compact(d, &retired, scratch)
+    history.unpin(pin)
+    history.reclaim(&retired)
+    if retired == null || !equal(r.slice(a, old, 0, r.size(old)), "한é!🐇\n") { return 12 }
+    if !doc.history(d, false) || doc.dirty(d) { return 13 }
+    if !doc.history(d, true) || !doc.dirty(d) { return 14 }
+    history.unpin(pin2)
+    history.reclaim(&retired)
+    if retired != null || !equal(r.slice(a, d.root, 0, r.size(d.root)), "한é!🐇\n") { return 15 }
+    let lines = doc.create(a, "", "x\n한글", 8)
+    doc.set_point(lines, 1)
+    if doc.after(a, lines) != 2 { return 16 }
+    doc.set_point(lines, 2)
+    if doc.after(a, lines) != 5 || doc.before(a, lines) != 1 { return 17 }
+    let base = r.build(a, "한🐇\r\nend", 12)
+    let changed = r.build(a, "한🐈\r\nend", 12)
+    let diff = rpc.difference(base, changed)
+    if diff.start != 3 || diff.end != 7 || diff.old_end != 7 { return 20 }
+    let lf = r.build(a, "한🐇\nend", 11)
+    let delta = rpc.difference(base, lf)
+    if delta.start != 7 || delta.old_end != 9 || delta.end != 8 { return 21 }
+    release(scratch)
+    release(a)
+    0
+}

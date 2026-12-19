@@ -1,0 +1,338 @@
+// View code is the only part of the editor that paints terminal cells.
+// All coordinates are zero-based. Slots use UTF-8 bytes, not cell indices.
+const PAPER: i64 = 0x111720
+const CURRENT: i64 = 0x182330
+const BAR: i64 = 0x202b39
+const FLOAT: i64 = 0x1b2532
+const FOCUS: i64 = 0x2a4150
+const INK: i64 = 0xd9e1eb
+const QUIET: i64 = 0x90a1b9
+const DIM: i64 = 0x657893
+const MINT: i64 = 0x86dfc6
+const GOLD: i64 = 0xefc489
+const PINK: i64 = 0xf391a4
+const LILAC: i64 = 0xc3adfa
+const BLUE: i64 = 0x8ec8fa
+
+fn ink(fg: i64, bg: i64) -> i64 { ui.style(fg, bg, 0) }
+fn bold(fg: i64, bg: i64) -> i64 { ui.style(fg, bg, ui.BOLD) }
+
+fn span(f: *ui.Frame, x: i64, y: i64, w: i64, text: *u8, color: i64) -> i64 {
+    ui.write(f, x, y, w, text, length(text), color)
+}
+
+fn right(f: *ui.Frame, edge: i64, y: i64, text: *u8, color: i64) -> i64 {
+    let x = edge - ui.width(text, length(text))
+    ui.text(f, x, y, text, color)
+    x
+}
+
+fn tab(f: *ui.Frame, d: *doc.Doc, x: i64, room: i64, active: bool) -> i64 {
+    let color = if active { bold(INK, PAPER) } else { ink(QUIET, BAR) }
+    let bg = if active { PAPER } else { BAR }
+    let width = txt.min(txt.min(30, ui.width(d.name, length(d.name)) + 5), room)
+    if width < 6 { return 0 }
+    ui.fill(f, x, 0, width, 1, color)
+    span(f, x + 2, 0, width - 4, d.name, color)
+    if doc.dirty(d) { ui.text(f, x + width - 2, 0, "●", ink(GOLD, bg)) }
+    width
+}
+
+fn tabs(e: *Editor, f: *ui.Frame) {
+    ui.fill(f, 0, 0, f.cols, 1, ink(INK, BAR))
+    ui.text(f, 0, 0, "  QUILL  ", bold(PAPER, MINT))
+    var limit = f.cols
+    if f.cols >= 51 {
+        let right_text = if e.status[0] == 0 { "M-x  Commands" } else { e.status }
+        let color = if equal(e.status, "LSP ready") { MINT } else { QUIET }
+        limit = right(f, f.cols - 2, 0, right_text, ink(color, BAR)) - 2
+    }
+    var x = 9
+    var d = e.first
+    // If all tabs do not fit, start with the current buffer.
+    var total = x
+    while d != null && total <= limit {
+        total += txt.min(30, ui.width(d.name, length(d.name)) + 5)
+        d = d.next
+    }
+    d = e.first
+    if total > limit { d = e.current }
+    while d != null && x < limit {
+        let n = tab(f, d, x, limit - x, d == e.current)
+        if n == 0 { break }
+        x += n
+        d = d.next
+    }
+}
+
+fn keyword(s: *u8) -> bool {
+    return equal(s, "fn") || equal(s, "pub") || equal(s, "let") || equal(s, "var") ||
+        equal(s, "const") || equal(s, "if") || equal(s, "else") || equal(s, "while") ||
+        equal(s, "return") || equal(s, "break") || equal(s, "continue") || equal(s, "as") ||
+        equal(s, "theorem") || equal(s, "def") || equal(s, "struct") || equal(s, "type") ||
+        equal(s, "match") || equal(s, "by") || equal(s, "comptime") || equal(s, "import") ||
+        equal(s, "include") || equal(s, "for") || equal(s, "from") || equal(s, "in") ||
+        equal(s, "class") || equal(s, "function") || equal(s, "opaque") || equal(s, "hit")
+}
+
+struct TokenStyle { stop: i64, fg: i64, flags: i64 }
+
+fn syntax(a: *Arena, s: *u8, n: i64, p: i64, note: bool, heading: bool, t: *TokenStyle) {
+    let first = s[p] as i64
+    t.fg = if heading { BLUE } else { INK }
+    t.stop = p + 1
+    t.flags = if heading { ui.BOLD } else { 0 }
+    if !note && ((first == 47 && s[p + 1] == '/') || first == 35) {
+        t.fg = QUIET
+        t.flags = ui.ITALIC
+        t.stop = n
+    } else if first == 34 || first == 39 || first == 96 {
+        t.fg = GOLD
+        while t.stop < n {
+            let c = s[t.stop] as i64
+            t.stop += 1
+            if c == first { break }
+            if c == 92 && t.stop < n { t.stop += 1 }
+        }
+    } else if txt.word(first) {
+        while t.stop < n && txt.word(s[t.stop] as i64) { t.stop += 1 }
+        if t.stop - p > 32 { return }
+        let word = substring(a, s + p, t.stop - p)
+        if equal(word, "TODO") || equal(word, "FIXME") { t.fg = PINK; t.flags = ui.BOLD }
+        else if equal(word, "DOING") { t.fg = GOLD; t.flags = ui.BOLD }
+        else if equal(word, "DONE") { t.fg = MINT; t.flags = ui.BOLD }
+        else if !note {
+            if keyword(word) { t.fg = LILAC; t.flags = ui.BOLD }
+            else if (first >= 48 && first <= 57) || equal(word, "true") ||
+                equal(word, "false") || equal(word, "null") { t.fg = PINK }
+            else if equal(word, "i64") || equal(word, "u8") || equal(word, "bool") ||
+                (first >= 65 && first <= 90) { t.fg = MINT }
+            else if s[t.stop] == '(' { t.fg = BLUE }
+        }
+    } else if !note && first < 128 { t.fg = QUIET }
+}
+
+fn line_text(e: *Editor, f: *ui.Frame, d: *doc.Doc, row: i64, x: i64, y: i64, bg: i64) {
+    var start = rope.start(d.root, row)
+    var n = rope.end(d.root, row) - start
+    var col = 0
+    let initial = rope.at(d.root, start)
+    // Bound token scanning and copying for long single-line files.
+    if n > f.cols + 128 && rope.plain(d.root, start, start + n) {
+        col = txt.max(0, d.left - 64)
+        if col >= n { return }
+        start += col
+        n = txt.min(n - col, f.cols + 128)
+    }
+    let s = rope.slice(e.tmp, d.root, start, start + n)
+    let note = equal(d.language, "org") || equal(d.language, "markdown") || equal(d.language, "text")
+    let heading = note && (initial == 42 || initial == 35)
+    var from = doc.range_start(d)
+    var to = doc.range_end(d)
+    if d == e.current && e.mode == SEARCH && e.found >= 0 {
+        from = e.found
+        to = from + e.query.len
+    }
+    var p = 0
+    var token = zeroed(TokenStyle)
+    while p < n && x + col - d.left < f.cols {
+        if p >= token.stop { syntax(e.tmp, s, n, p, note, heading, &token) }
+        let g = ui.glyph(s + p, n - p)
+        let w = if s[p] == 9 { 4 - col % 4 } else { g.cells }
+        let selected = start + p >= from && start + p < to
+        let color = if selected { ink(PAPER, if e.mode == SEARCH { GOLD } else { MINT }) }
+            else { ui.style(token.fg, bg, token.flags) }
+        let at = x + col - d.left
+        if at >= x {
+            if s[p] == 9 { ui.fill(f, at, y, w, 1, color) }
+            else if at + w <= f.cols { ui.write(f, at, y, w, s + p, g.bytes, color) }
+        }
+        col += w
+        p += g.bytes
+    }
+}
+
+fn modeline(e: *Editor, f: *ui.Frame, d: *doc.Doc, y: i64, row: i64, column: i64) {
+    let a = f.mem
+    let active = d == e.current
+    let tint = if active { MINT } else { QUIET }
+    let style = ink(QUIET, BAR)
+    ui.fill(f, 0, y, f.cols, 1, style)
+    let badge = join(a, "  ", join(a, d.language, "  "))
+    var x = ui.text(f, 0, y, badge, bold(PAPER, tint)) + 2
+    let pos = join(a, ui.decimal(a, row + 1), join(a, ":", ui.decimal(a, column + 1)))
+    let edge = right(f, f.cols - 2, y, pos, bold(INK, BAR)) - 2
+    if edge - x >= 16 {
+        let format = if d.eol[0] == 13 { "UTF-8  CRLF" } else { "UTF-8  LF" }
+        right(f, edge, y, format, style)
+    }
+    if active && e.report != null && e.report.count > 0 && edge - x >= 33 {
+        let items = join(a, ui.decimal(a, e.report.count), if e.report.count == 1 { " issue" } else { " issues" })
+        x += ui.text(f, x, y, items, bold(PINK, BAR)) + 2
+    }
+    if d.mark >= 0 && edge - x >= 27 { ui.text(f, x, y, "MARK", bold(GOLD, BAR)); }
+    else if active && e.split != null && edge - x >= 22 { span(f, x, y, edge - x - 15, d.name, style); }
+    else if d.path[0] != 0 && !d.stamp.exists && edge - x >= 25 { ui.text(f, x, y, "New file", style); }
+}
+
+fn pane(e: *Editor, f: *ui.Frame, d: *doc.Doc, top: i64, h: i64) {
+    let row = doc.row(d)
+    let col = doc.column(e.tmp, d)
+    let total = rope.breaks(d.root) + 1
+    let digits = txt.max(3, length(ui.decimal(f.mem, total)))
+    let gutter = if f.cols < 24 { 0 } else { digits + 3 }
+    let visible = h - 1
+    let room = f.cols - gutter
+    if d.top > row { d.top = row }
+    if d.top + visible <= row { d.top = row - visible + 1 }
+    if d.left > col { d.left = txt.max(col - room / 4, 0) }
+    if d.left + room <= col { d.left = col - room + 1 }
+    var i = 0
+    while i < visible && d.top + i < total {
+        let number = d.top + i
+        let active = number == row && d == e.current
+        let bg = if active { CURRENT } else { PAPER }
+        let y = top + i
+        if active { ui.fill(f, 0, y, f.cols, 1, ink(INK, bg)) }
+        if gutter > 0 {
+            right(f, gutter - 2, y, ui.decimal(f.mem, number + 1), ink(if active { MINT } else { DIM }, bg))
+            if active { ui.text(f, 0, y, "▎", ink(MINT, bg)) }
+        }
+        line_text(e, f, d, number, gutter, y, bg)
+        i += 1
+    }
+    if d == e.current { ui.cursor(f, gutter + col - d.left, top + row - d.top) }
+    modeline(e, f, d, top + visible, row, col)
+}
+
+fn panel(e: *Editor, f: *ui.Frame) {
+    let list = choices(e)
+    let w = txt.min(76, f.cols - 2)
+    let rows = txt.min(txt.max(1, list.count), txt.min(9, f.rows - 7))
+    if rows < 1 || w < 20 { return }
+    let x = (f.cols - w) / 2
+    let y = f.rows - rows - 5
+    let dim = ink(QUIET, FLOAT)
+    if x < 7 { ui.fill(f, 0, y, f.cols, rows + 3, ink(INK, PAPER)) }
+    ui.fill(f, x, y, w, rows + 3, dim)
+    ui.box(f, x, y, w, rows + 3, ink(DIM, FLOAT))
+    let title = join(f.mem, " ", join(f.mem, label(e), " "))
+    span(f, x + 2, y, w - 10, title, bold(MINT, FLOAT))
+    right(f, x + w - 2, y, join(f.mem, " ", join(f.mem, ui.decimal(f.mem, list.count), " ")), dim)
+    let first = txt.clamp(e.selected - rows / 2, 0, list.count - rows)
+    var item = list.first
+    var i = 0
+    while i < first { item = item.next; i += 1 }
+    if item == null {
+        let empty = if e.mode == SYMBOL && e.outline == null { "Indexing…" } else { "No matches" }
+        span(f, x + 2, y + 1, w - 4, empty, dim)
+    }
+    while item != null && i < first + rows {
+        let highlight = i == e.selected
+        let at = y + 1 + i - first
+        let bg = if highlight { FOCUS } else { FLOAT }
+        let fg = if highlight { MINT } else { INK }
+        if highlight {
+            ui.fill(f, x + 1, at, w - 2, 1, ink(INK, bg))
+            ui.text(f, x + 2, at, "›", bold(fg, bg))
+            span(f, x + 3, y + rows + 1, w - 6, item.help, dim)
+        }
+        let shortcut = ui.width(item.shortcut, length(item.shortcut))
+        var room = w - 7
+        if shortcut > 0 && shortcut < w / 2 {
+            right(f, x + w - 3, at, item.shortcut, ink(if highlight { INK } else { QUIET }, bg))
+            room -= shortcut + 1
+        }
+        span(f, x + 4, at, room, item.label, ink(fg, bg))
+        item = item.next
+        i += 1
+    }
+}
+
+fn hover(e: *Editor, f: *ui.Frame) {
+    let text = e.popup.text
+    let w = txt.min(f.cols - 2, 78)
+    let limit = txt.min(f.rows - 5, 9)
+    if limit < 1 || w < 12 { return }
+    var p = 0
+    var lines = 1
+    while text[p] != 0 && lines < limit {
+        if text[p] == 10 { lines += 1 }
+        p += 1
+    }
+    let x = (f.cols - w) / 2
+    let y = if f.cursor_y > f.rows / 2 { 1 } else { f.rows - lines - 4 }
+    ui.fill(f, x, y, w, lines + 2, ink(INK, FLOAT))
+    ui.box(f, x, y, w, lines + 2, ink(DIM, FLOAT))
+    ui.text(f, x + 2, y, " Hover ", bold(MINT, FLOAT))
+    p = 0
+    var i = 0
+    while i < lines {
+        let start = p
+        while text[p] != 0 && text[p] != 10 { p += 1 }
+        ui.write(f, x + 2, y + i + 1, w - 4, text + start, p - start, ink(INK, FLOAT))
+        if text[p] == 0 { break }
+        p += 1
+        i += 1
+    }
+}
+
+fn footer(e: *Editor, f: *ui.Frame) {
+    let y = f.rows - 1
+    if e.mode != 0 {
+        if menu(e.mode) { panel(e, f) }
+        let x = span(f, 1, y, f.cols / 2, join(f.mem, label(e), "  "), bold(MINT, PAPER)) + 1
+        let failed = e.mode == SEARCH && e.query.len > 0 && e.found < 0
+        var p = 0
+        let room = f.cols - x - 1
+        let width = ui.width(e.query.data, e.query.len)
+        if width > room { p = txt.byte_at(e.query.data, e.query.len, width - room + 1) }
+        let n = span(f, x, y, room, e.query.data + p, ink(if failed { PINK } else { INK }, PAPER))
+        ui.cursor(f, x + n, y)
+        return
+    }
+    if e.popup != null { hover(e, f) }
+    if e.prefix[0] != 0 { ui.text(f, 1, y, join(f.mem, e.prefix, " …"), bold(GOLD, PAPER)); }
+    else if e.describing { ui.text(f, 1, y, "Describe key   Press a key sequence, C-g to cancel", bold(GOLD, PAPER)); }
+    else if e.until > 0 { ui.text(f, 1, y, e.notice, ink(INK, PAPER)); }
+    else if e.report != null && e.report.count > 0 {
+        ui.text(f, 1, y, "F8", bold(PINK, PAPER))
+        ui.text(f, 5, y, e.report.text, ink(INK, PAPER));
+    } else {
+        ui.text(f, 1, y, "C-x C-s", bold(MINT, PAPER))
+        ui.text(f, 9, y, "Save", ink(QUIET, PAPER))
+        ui.text(f, 16, y, "M-x", bold(MINT, PAPER))
+        ui.text(f, 20, y, "Commands", ink(QUIET, PAPER))
+        if f.cols >= 44 {
+            ui.text(f, 31, y, "C-s", bold(MINT, PAPER))
+            ui.text(f, 35, y, "Find", ink(QUIET, PAPER))
+        }
+        if f.cols >= 60 {
+            ui.text(f, 42, y, "M-i", bold(MINT, PAPER))
+            ui.text(f, 46, y, "Outline", ink(QUIET, PAPER))
+        }
+        if f.cols >= 67 {
+            ui.text(f, 56, y, "C-q", bold(MINT, PAPER))
+            ui.text(f, 60, y, "Quit", ink(QUIET, PAPER))
+        }
+    }
+}
+
+fn draw(e: *Editor) -> bool {
+    let f = ui.begin(&e.display, e.term.rows, e.term.cols)
+    if f == null { return false }
+    ui.fill(f, 0, 0, f.cols, f.rows, ink(INK, PAPER))
+    if f.rows < 4 || f.cols < 16 {
+        ui.text(f, 0, 0, "Quill  C-q quit", bold(MINT, PAPER))
+        return ui.present(&e.display, 1)
+    }
+    tabs(e, f)
+    if e.split == null || f.rows < 8 { pane(e, f, e.current, 1, f.rows - 2) }
+    else {
+        let top = (f.rows - 2) / 2
+        pane(e, f, if e.lower { e.split } else { e.current }, 1, top)
+        pane(e, f, if e.lower { e.current } else { e.split }, top + 1, f.rows - 2 - top)
+    }
+    footer(e, f)
+    ui.present(&e.display, 1)
+}

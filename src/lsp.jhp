@@ -1,0 +1,305 @@
+// All stdio, JSON, UTF-16 conversion and protocol state are confined to
+// one thread. The UI only sends immutable snapshots and receives results.
+import "@std/arena.jhp" { Arena, arena, reset_arena, alloc, release, buffer, join, substring }
+import "@std/bytes.jhp" { length, equal }
+import "@tui/tui.jhp" { millis, decimal }
+import "channel.jhp" as ch
+import "process.jhp" as proc
+import "protocol.jhp" as rpc
+import "json.jhp" as j
+import "text.jhp" as txt
+
+struct Client {
+    service: *ch.Service
+    tmp: *Arena
+    bytes: *u8
+    child: *proc.Child
+    ready: bool
+    deadline: i64
+    incremental: bool
+    save: bool
+    include_text: bool
+    current: *ch.Message
+    uri: *u8
+    version: i64
+    serial: i64
+    query: i64
+    request: i64
+    query_point: i64
+    query_intent: i64
+    query_deadline: i64
+    shutdown: bool
+}
+
+fn keep(c: *Client, job: *ch.Message) {
+    if c.current != null { ch.discard(c.current) }
+    c.current = job
+    c.uri = null
+    if job != null && job.path[0] != 0 { c.uri = rpc.uri(job.mem, job.path) }
+}
+
+fn submit(c: *Client, job: *ch.Message) -> bool {
+    let p = c.child
+    let a = c.tmp
+    let opened = c.current != null && c.uri != null
+    let switching = opened && (c.current.target != job.target || !equal(c.current.path, job.path))
+    if switching && !rpc.close(p, a, c.uri) { return false }
+    if !opened || switching || job.rev != c.current.rev {
+        c.query = 0
+        c.version += 1
+        if job.path[0] != 0 {
+            if !opened || switching {
+                var language = c.service.config.language
+                if language == null { language = job.language }
+                if !rpc.open(p, a, rpc.uri(a, job.path), language, c.version, job.root) { return false }
+            } else if !rpc.change(p, a, c.uri, c.version, c.current.root, job.root, c.incremental) {
+                return false
+            }
+        }
+    }
+    if job.path[0] == 0 {
+        if job.kind == ch.HOVER || job.kind == ch.COMPLETE {
+            ch.notice(c.service, "Save the buffer before requesting language features")
+        }
+    } else if job.kind == ch.SAVE && c.save {
+        if !rpc.save(p, a, rpc.uri(a, job.path), job.root, c.include_text) { return false }
+    } else if job.kind == ch.HOVER || job.kind == ch.COMPLETE {
+        if c.query != 0 {
+            let cancel = join(a, `{"id":`, join(a, decimal(a, c.query), "}"))
+            rpc.simple(p, a, "$/cancelRequest", -1, cancel)
+        }
+        c.serial += 1
+        c.query = c.serial
+        c.request = job.kind
+        c.query_point = job.point
+        c.query_intent = job.intent
+        c.query_deadline = millis() + 5000
+        if !rpc.query(p, a, rpc.uri(a, job.path), job, c.query) { return false }
+    }
+    keep(c, job)
+    true
+}
+
+fn configured(c: *Client, value: *j.Value) -> bool {
+    let caps = j.get(j.get(value, "result"), "capabilities")
+    if caps == null || caps.kind != j.OBJECT { return false }
+    let encoding = j.field(caps, "positionEncoding")
+    if encoding[0] != 0 && !equal(encoding, "utf-16") { return false }
+    let sync = j.get(caps, "textDocumentSync")
+    c.incremental = j.integer(sync, j.integer(j.get(sync, "change"), 1)) == 2
+    let save = j.get(sync, "save")
+    c.save = save != null && (save.kind == j.TRUE || save.kind == j.OBJECT)
+    let include_text = j.get(save, "includeText")
+    c.include_text = include_text != null && include_text.kind == j.TRUE
+    if !rpc.simple(c.child, c.tmp, "initialized", -1, "{}") { return false }
+    c.ready = true
+    ch.status(c.service, "LSP ready")
+    true
+}
+
+// Never hang a server that asks for a client capability we don't offer.
+fn answer(c: *Client, method: *u8, id: *j.Value, params: *j.Value) -> bool {
+    let b = buffer(c.tmp)
+    j.raw(b, `{"jsonrpc":"2.0","id":`)
+    if id.kind == j.STRING { j.quote(b, id.text) }
+    else if id.kind == j.NUMBER { j.number(b, id.num) }
+    else { return false }
+    if equal(method, "workspace/configuration") {
+        let items = j.get(params, "items")
+        j.raw(b, `,"result":[`)
+        if items != null && items.kind == j.ARRAY {
+            var item = items.first
+            while item != null {
+                if item != items.first { j.raw(b, ",") }
+                j.raw(b, "null")
+                item = item.next
+            }
+        }
+        j.raw(b, "]}")
+    } else if equal(method, "window/showMessageRequest") || equal(method, "window/workDoneProgress/create") {
+        j.raw(b, `,"result":null}`)
+    } else {
+        j.raw(b, `,"error":{"code":-32601,"message":"Unsupported client method"}}`)
+    }
+    rpc.send(c.child, b)
+}
+
+fn information(a: *Arena, value: *j.Value) -> *u8 {
+    if value == null { return "No hover information" }
+    if value.kind == j.STRING { return value.text }
+    if value.kind == j.OBJECT { return j.field(value, "value") }
+    if value.kind != j.ARRAY { return "No hover information" }
+    let b = buffer(a)
+    var part = value.first
+    while part != null && b.len < 8192 {
+        if b.len != 0 { j.raw(b, "\n") }
+        if part.kind == j.STRING { j.raw(b, part.text) }
+        else { j.raw(b, j.field(part, "value")) }
+        part = part.next
+    }
+    txt.finish(b)
+}
+
+// 1 transfers m to the UI, 0 discards it, -1 tears down the connection.
+fn handle(c: *Client, m: *ch.Message, value: *j.Value) -> i64 {
+    let method = j.field(value, "method")
+    let id = j.get(value, "id")
+    let params = j.get(value, "params")
+    if method[0] != 0 && id != null {
+        if answer(c, method, id, params) { return 0 }
+        return -1
+    }
+    if method[0] == 0 && id != null {
+        let number = j.integer(id, -1)
+        if number == 1 && !c.ready {
+            if configured(c, value) { return 0 }
+            return -1
+        }
+        if number == 2 { c.shutdown = true; return 0 }
+        if c.query == 0 || number != c.query || c.current == null { return 0 }
+        c.query = 0
+        m.target = c.current.target
+        m.rev = c.current.rev
+        m.point = c.query_point
+        m.intent = c.query_intent
+        let error = j.get(value, "error")
+        let result = j.get(value, "result")
+        if error != null {
+            m.kind = ch.INFO
+            m.text = j.field(error, "message")
+        } else if c.request == ch.HOVER {
+            m.kind = ch.INFO
+            m.text = information(m.mem, j.get(result, "contents"))
+        } else {
+            m.kind = ch.SUGGEST
+            m.value = result
+            if result != null && result.kind == j.OBJECT { m.value = j.get(result, "items") }
+        }
+        return 1
+    }
+    if equal(method, "textDocument/publishDiagnostics") && c.uri != null &&
+        equal(j.field(params, "uri"), c.uri) {
+        let version = j.get(params, "version")
+        if version != null && version.kind != j.NIL && j.integer(version, -1) != c.version { return 0 }
+        let list = j.get(params, "diagnostics")
+        if list == null || list.kind != j.ARRAY { return 0 }
+        m.kind = ch.DIAGNOSTICS
+        m.target = c.current.target
+        m.rev = c.current.rev
+        m.value = list
+        var item = list.first
+        while item != null {
+            if m.count == 0 { m.text = j.field(item, "message") }
+            m.count += 1
+            item = item.next
+        }
+        return 1
+    }
+    if equal(method, "window/showMessage") { ch.notice(c.service, j.field(params, "message")) }
+    0
+}
+
+fn dispatch(c: *Client) -> bool {
+    var pos = 0
+    let p = c.child
+    while p.rx.len > 0 {
+        let n = rpc.frame(p.rx, &pos)
+        if n == 0 { return true }
+        if n < 0 { return false }
+        let m = ch.message(0)
+        let v = j.parse(m.mem, p.rx.data + pos, n - pos)
+        proc.consume(p, n)
+        if v == null || v.kind != j.OBJECT { release(m.mem); return false }
+        let action = handle(c, m, v)
+        if action == 1 { ch.deliver(c.service, m) }
+        else { release(m.mem) }
+        if action < 0 { return false }
+    }
+    true
+}
+
+fn disconnect(c: *Client, graceful: bool) {
+    let p = c.child
+    if p == null { return }
+    if graceful && c.ready && !p.exited {
+        if c.uri != null { rpc.close(p, c.tmp, c.uri) }
+        rpc.simple(p, c.tmp, "shutdown", 2, "null")
+        let until = millis() + 180
+        while millis() < until && !p.exited && !c.shutdown {
+            if !proc.pump(c.service, p, 15, c.bytes) || !dispatch(c) { break }
+        }
+        rpc.simple(p, c.tmp, "exit", -1, "null")
+        let end = millis() + 80
+        while millis() < end && !p.exited {
+            if !proc.pump(c.service, p, 8, c.bytes) { break }
+        }
+    }
+    proc.destroy(p)
+    c.child = null
+    c.query = 0
+    c.ready = false
+    c.shutdown = false
+    keep(c, null)
+}
+
+fn connect(c: *Client) {
+    let s = c.service
+    if s.config.server == null { return }
+    c.child = proc.launch(s.config, s.config.server)
+    if c.child == null { ch.status(s, "LSP unavailable"); return }
+    c.deadline = millis() + 12000
+    c.serial = 2
+    c.version = 0
+    ch.status(s, "LSP starting")
+    rpc.initialize(c.child, c.tmp, s.config)
+}
+
+pub fn worker(s: *ch.Service) {
+    let mem = arena()
+    var c = zeroed(Client)
+    c.service = s
+    c.bytes = alloc(mem, 16384)
+    c.tmp = arena()
+    connect(&c)
+    while !ch.stopping(s) {
+        reset_arena(c.tmp)
+        let p = c.child
+        if p == null || (c.ready && p.tx.len < 1048576) {
+            let job = ch.receive(&s.jobs)
+            if job != null {
+                if job.kind == ch.RESTART {
+                    disconnect(&c, true)
+                    connect(&c)
+                    ch.discard(job)
+                } else if p == null {
+                    if job.kind == ch.HOVER || job.kind == ch.COMPLETE {
+                        ch.notice(s, "No language server. Start Quill with --lsp PROGRAM")
+                    }
+                    ch.discard(job)
+                } else if !submit(&c, job) {
+                    ch.discard(job)
+                    disconnect(&c, false)
+                    ch.status(s, "LSP message too large")
+                }
+                continue
+            }
+        }
+        var timeout = -1
+        if p != null && (!c.ready || c.query != 0) { timeout = 100 }
+        let ok = proc.pump(s, p, timeout, c.bytes)
+        if p != null {
+            if !ok || !dispatch(&c) || p.output < 0 || (!c.ready && millis() >= c.deadline) {
+                let reason = proc.reason(c.tmp, p, "Server disconnected or initialization failed")
+                ch.notice(s, join(c.tmp, "LSP. ", reason))
+                disconnect(&c, false)
+                ch.status(s, "LSP offline")
+            } else if c.query != 0 && millis() >= c.query_deadline {
+                ch.notice(s, "Language request timed out")
+                c.query = 0
+            }
+        }
+    }
+    disconnect(&c, true)
+    release(c.tmp)
+    release(mem)
+}

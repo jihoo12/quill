@@ -1,0 +1,225 @@
+fn insert(e: *Editor, s: *u8, n: i64, typing: bool) {
+    if doc.replace(e.current, s, n, typing) { changed(e) }
+    else { notify(e, "Edit rejected. Use UTF-8 text up to 16 MiB") }
+}
+
+fn remove(e: *Editor, backwards: bool) {
+    let d = e.current
+    var start = doc.range_start(d)
+    var end = doc.range_end(d)
+    if start == end {
+        if backwards { start = doc.before(e.tmp, d) }
+        else { end = doc.after(e.tmp, d) }
+    }
+    if start != end && doc.edit(d, start, end, "", 0, false) { changed(e) }
+}
+
+fn copy_selection(e: *Editor, name: *u8) {
+    let d = e.current
+    var start = doc.range_start(d)
+    var end = doc.range_end(d)
+    if equal(name, "kill-line") {
+        start = d.point
+        end = rope.end(d.root, doc.row(d))
+        if start == end { end = doc.after(e.tmp, d) }
+    }
+    if start == end { notify(e, "No selection"); return }
+    e.clip.len = 0
+    append(e.clip, rope.slice(e.tmp, d.root, start, end), end - start)
+    if equal(name, "copy-region") {
+        d.mark = -1
+        notify(e, "Copied. C-y to paste")
+    } else if doc.edit(d, start, end, "", 0, false) { changed(e) }
+}
+
+fn navigate(e: *Editor, name: *u8) -> bool {
+    let d = e.current
+    if equal(name, "forward-char") { doc.set_point(d, doc.after(e.tmp, d)) }
+    else if equal(name, "backward-char") { doc.set_point(d, doc.before(e.tmp, d)) }
+    else if equal(name, "next-line") { doc.vertical(e.tmp, d, 1) }
+    else if equal(name, "previous-line") { doc.vertical(e.tmp, d, -1) }
+    else if equal(name, "beginning-of-line") { doc.set_point(d, rope.start(d.root, doc.row(d))) }
+    else if equal(name, "end-of-line") { doc.set_point(d, rope.end(d.root, doc.row(d))) }
+    else if equal(name, "beginning-of-buffer") { doc.set_point(d, 0) }
+    else if equal(name, "end-of-buffer") { doc.set_point(d, rope.size(d.root)) }
+    else if equal(name, "forward-word") || equal(name, "backward-word") {
+        doc.word(d, equal(name, "forward-word"))
+    } else if equal(name, "page-down") || equal(name, "page-up") {
+        let count = txt.max(1, e.term.rows / if e.split == null { 1 } else { 2 } - 4)
+        doc.vertical(e.tmp, d, if equal(name, "page-down") { count } else { -count })
+    } else { return false }
+    true
+}
+
+fn diagnostic(e: *Editor) {
+    let m = e.report
+    let d = e.current
+    if m == null || m.count == 0 { notify(e, "No diagnostics"); return }
+    if m.kind == ch.CHECKED {
+        if m.line >= 0 {
+            let pos = rope.start(d.root, m.line) + txt.max(0, m.column)
+            if doc.boundary(d.root, pos) { doc.set_point(d, pos) }
+        }
+        notify(e, m.text)
+        return
+    }
+    var best: *json.Value = null
+    let row = doc.row(d)
+    let col = rpc.character(e.tmp, d.root, row, d.point)
+    var best_row = 0
+    var best_col = 0
+    var ahead = false
+    var item = m.value.first
+    var i = 0
+    while item != null && i < 1000 {
+        let range = json.get(json.get(item, "range"), "start")
+        let line = json.integer(json.get(range, "line"), -1)
+        let column = json.integer(json.get(range, "character"), -1)
+        let after = line > row || (line == row && column > col)
+        let earlier = line < best_row || (line == best_row && column < best_col)
+        if line >= 0 && line <= rope.breaks(d.root) && column >= 0 &&
+            (best == null || (after && !ahead) || (after == ahead && earlier)) {
+            best_row = line
+            best_col = column
+            ahead = after
+            best = item
+        }
+        item = item.next
+        i += 1
+    }
+    if best == null { notify(e, "No diagnostic locations"); return }
+    d.mark = -1
+    doc.set_point(d, rpc.offset(e.tmp, d.root, best_row, best_col))
+    notify(e, json.field(best, "message"))
+}
+
+fn language_action(e: *Editor, kind: i64) {
+    if e.config.server == null { notify(e, "Start Quill with --lsp PROGRAM"); return }
+    let job = ch.snapshot(kind, e.current)
+    job.intent = e.intent
+    if !ch.submit(&e.language, job) {
+        notify(e, "Language queue is busy")
+        return
+    }
+    if kind == ch.RESTART {
+        e.lsp_rev = 0
+        sync(e, ch.SYNC)
+    } else { notify(e, "Waiting for language server…") }
+}
+
+fn execute(e: *Editor, name: *u8) {
+    let d = e.current
+    d.typing = false
+    e.redraw = true
+    let danger = e.danger
+    e.danger = 0
+    e.until = 0
+    let action = cmd.find(e.map, name)
+    if action == null { notify(e, "Unknown command"); return }
+    if action.external { invoke_extension(e, name); return }
+    if navigate(e, name) { return }
+    if equal(name, "execute-command") { prompt(e, COMMAND) }
+    else if equal(name, "describe-key") { e.describing = true }
+    else if equal(name, "find-file") { prompt(e, OPEN) }
+    else if equal(name, "save-as") { prompt(e, SAVE_AS) }
+    else if equal(name, "save-buffer") { save(e, d.path) }
+    else if equal(name, "isearch-forward") { prompt(e, SEARCH) }
+    else if equal(name, "goto-line") { prompt(e, LINE) }
+    else if equal(name, "switch-buffer") { prompt(e, SWITCH) }
+    else if equal(name, "goto-symbol") { prompt(e, SYMBOL) }
+    else if equal(name, "next-buffer") || equal(name, "previous-buffer") {
+        activate(e, choose_next(e, equal(name, "previous-buffer")))
+    } else if equal(name, "new-buffer") {
+        let fresh = doc.create(e.mem, "", "", 0)
+        append_doc(e, fresh)
+        activate(e, fresh)
+    } else if equal(name, "split-window") {
+        if e.split == null {
+            e.split = choose_next(e, false)
+            if e.split == d {
+                e.split = doc.create(e.mem, "", "", 0)
+                append_doc(e, e.split)
+            }
+        }
+    } else if equal(name, "other-window") {
+        if e.split != null { activate(e, e.split) }
+        else { notify(e, "C-x 2 to split the window") }
+    } else if equal(name, "delete-other-windows") { e.split = null; e.lower = false }
+    else if equal(name, "kill-buffer") {
+        if !doc.dirty(d) || danger == 1 { close_buffer(e) }
+        else { e.danger = 1; notify(e, "Unsaved buffer. Repeat C-x k to discard") }
+    } else if equal(name, "quit") {
+        if !unsaved(e) || danger == 2 { e.quit = true }
+        else { e.danger = 2; notify(e, "Unsaved changes. C-q again to discard or C-x C-s to save") }
+    } else if equal(name, "newline") { insert(e, d.eol, length(d.eol), false) }
+    else if equal(name, "indent") { insert(e, "    ", 4 - doc.column(e.tmp, d) % 4, false) }
+    else if equal(name, "delete-backward") { remove(e, true) }
+    else if equal(name, "delete-forward") { remove(e, false) }
+    else if equal(name, "undo") || equal(name, "redo") {
+        if doc.history(d, equal(name, "redo")) { changed(e) }
+        else { notify(e, "No further history") }
+    } else if equal(name, "set-mark") {
+        d.mark = if d.mark < 0 { d.point } else { -1 }
+        notify(e, if d.mark < 0 { "Mark cleared" } else { "Mark set. Move to select" })
+    } else if equal(name, "select-all") { d.mark = 0; doc.set_point(d, rope.size(d.root)) }
+    else if equal(name, "kill-line") || equal(name, "kill-region") || equal(name, "copy-region") {
+        copy_selection(e, name)
+    } else if equal(name, "yank") {
+        if e.clip.len > 0 { insert(e, e.clip.data, e.clip.len, false) }
+    } else if equal(name, "reload-extensions") {
+        if ch.submit(&e.extension, ch.message(ch.RELOAD)) { notify(e, "Loading extensions…") }
+        else { notify(e, "Extension queue is busy") }
+    } else if equal(name, "check-buffer") {
+        if doc.dirty(d) || !d.stamp.exists { notify(e, "Save the file before checking it") }
+        else if ch.submit(&e.index, ch.snapshot(ch.CHECK, d)) { notify(e, "Checking…") }
+        else { notify(e, "Checker is busy") }
+    } else if equal(name, "lsp-hover") { language_action(e, ch.HOVER) }
+    else if equal(name, "lsp-complete") { language_action(e, ch.COMPLETE) }
+    else if equal(name, "restart-lsp") { language_action(e, ch.RESTART) }
+    else if equal(name, "next-diagnostic") { diagnostic(e) }
+    else if equal(name, "redraw") { ui.invalidate(&e.display) }
+}
+
+fn effect(e: *Editor, m: *ch.Message) {
+    if m.intent != e.intent || e.mode != 0 { return }
+    let d = e.current
+    let value = m.value
+    let action = json.field(value, "action")
+    let text = json.field(value, "text")
+    if m.generation != e.map.generation || m.target != d || m.rev != d.rev ||
+        m.point != d.point || m.mark != d.mark {
+        if !equal(action, "message") && !equal(action, "done") {
+            notify(e, "Buffer changed. Ignored late extension result")
+        }
+        return
+    }
+    let start = json.integer(json.get(value, "start"), -1)
+    let end = json.integer(json.get(value, "end"), -1)
+    if equal(action, "replace") {
+        let payload = json.get(value, "text")
+        if payload != null && payload.kind == json.STRING &&
+            doc.edit(d, start, end, text, length(text), false) { changed(e); return }
+    } else if equal(action, "move") && doc.boundary(d.root, start) { doc.set_point(d, start); return }
+    else if equal(action, "message") { notify(e, text); return }
+    else if equal(action, "ask") || equal(action, "choose") {
+        let menu = equal(action, "choose")
+        let list = json.get(value, "items")
+        if menu && (list == null || list.kind != json.ARRAY || list.first == null) {
+            notify(e, "No choices")
+            return
+        }
+        drop(&e.popup)
+        e.describing = false
+        e.prefix = ""
+        m.text = text
+        m.value = list
+        e.popup = m
+        prompt(e, if menu { PICK } else { ASK })
+        return
+    }
+    else if equal(action, "execute") {
+        let command = cmd.find(e.map, text)
+        if command != null && !command.external { execute(e, text); return }
+    } else if equal(action, "done") { return }
+    notify(e, "Invalid extension action")
+}

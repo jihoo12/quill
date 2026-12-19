@@ -1,0 +1,203 @@
+// Nonblocking stdio for long-lived children. No shell, no editor
+// descriptors passed across exec, and no child output on the terminal.
+import "@std/arena.jhp" { Arena, Buffer, arena, alloc, buffer, reserve, release, substring, join, append }
+import "@std/bytes.jhp" { length, copy_bytes }
+import "@libjihoop/linux.jhp" as linux
+import "@libjihoop/numbers.jhp" { LINUX_NR_WAIT4 }
+import "@tui/tui.jhp" { millis, restore_signals }
+import "channel.jhp" { Config, Service, consume_signal }
+import "os.jhp" as os
+import "text.jhp" { env, min }
+
+pub const MAX_PACKET: i64 = 32 * 1024 * 1024
+const CLOEXEC: i64 = 0x80000
+const NONBLOCK: i64 = 0x800
+
+pub struct Child {
+    mem: *Arena
+    pid: i64
+    input: i64
+    output: i64
+    error: i64
+    tx: *Buffer
+    sent: i64
+    rx: *Buffer
+    log: *Buffer
+    exited: bool
+    status: i64
+}
+
+pub fn args(a: *Arena, count: i64) -> **u8 {
+    alloc(a, size_of(*u8) * (count + 1)) as **u8
+}
+
+fn executable(a: *Arena, vars: **u8, name: *u8) -> *u8 {
+    var i = 0
+    while name[i] != 0 {
+        if name[i] == '/' { return name }
+        i += 1
+    }
+    let paths = env(vars, "PATH=")
+    i = 0
+    while paths[i] != 0 {
+        let start = i
+        while paths[i] != 0 && paths[i] != ':' { i += 1 }
+        if i > start {
+            let prefix = substring(a, paths + start, i - start)
+            let file = join(a, prefix, join(a, "/", name))
+            if syscall(os.ACCESS, -100, file, 1) == 0 { return file }
+        }
+        if paths[i] != 0 { i += 1 }
+    }
+    null
+}
+
+fn low(pair: i64) -> i64 { pair & 0xffffffff }
+fn high(pair: i64) -> i64 { pair >> 32 }
+fn close_pair(pair: i64) { linux.os_close(low(pair)); linux.os_close(high(pair)) }
+fn nonblock(fd: i64) -> bool { syscall(os.FCNTL, fd, 4, NONBLOCK) == 0 }
+
+pub fn launch(config: *Config, argv: **u8) -> *Child {
+    let a = arena()
+    let path = executable(a, config.env, argv[0])
+    if path == null { release(a); return null }
+    var input = 0
+    var output = 0
+    var error = 0
+    if syscall(os.PIPE, &input, CLOEXEC) != 0 { release(a); return null }
+    if syscall(os.PIPE, &output, CLOEXEC) != 0 { close_pair(input); release(a); return null }
+    if syscall(os.PIPE, &error, CLOEXEC) != 0 {
+        close_pair(input)
+        close_pair(output)
+        release(a)
+        return null
+    }
+    var pid = -1
+    if nonblock(high(input)) && nonblock(low(output)) && nonblock(low(error)) {
+        pid = linux.os_fork()
+    }
+    if pid == 0 {
+        // Only async-signal-safe system calls between fork and exec.
+        syscall(os.SETPGID, 0, 0)
+        if linux.os_dup(low(input), 0) < 0 || linux.os_dup(high(output), 1) < 0 ||
+            linux.os_dup(high(error), 2) < 0 { linux.os_exit(126) }
+        restore_signals(config.term)
+        syscall(os.EXEC, path, argv, config.env)
+        linux.os_exit(127)
+    }
+    if pid < 0 {
+        close_pair(input)
+        close_pair(output)
+        close_pair(error)
+        release(a)
+        return null
+    }
+    syscall(os.SETPGID, pid, pid)
+    linux.os_close(low(input))
+    linux.os_close(high(output))
+    linux.os_close(high(error))
+    let p = alloc(a, size_of(Child)) as *Child
+    p.mem = a
+    p.pid = pid
+    p.input = high(input)
+    p.output = low(output)
+    p.error = low(error)
+    p.tx = buffer(a)
+    p.rx = buffer(a)
+    p.log = buffer(a)
+    p
+}
+
+pub fn close_input(p: *Child) {
+    if p.input >= 0 { linux.os_close(p.input); p.input = -1 }
+}
+
+pub fn consume(p: *Child, n: i64) {
+    let b = p.rx
+    b.len -= n
+    if b.len > 0 { copy_bytes(b.data, b.data + n, b.len) }
+}
+
+fn check_exit(p: *Child) {
+    if p.exited { return }
+    let rc = syscall(LINUX_NR_WAIT4, p.pid, &p.status, 1, 0)
+    if rc == p.pid || rc == -10 { p.exited = true }
+}
+
+fn read_some(fd: *i64, b: *Buffer, limit: i64, scratch: *u8) -> bool {
+    if *fd < 0 { return true }
+    let n = linux.os_read(*fd, scratch, 16384)
+    if n == -11 || n == -4 { return true }
+    if n < 0 { return false }
+    if n == 0 { linux.os_close(*fd); *fd = -1; return true }
+    if limit == MAX_PACKET && n > limit - b.len { return false }
+    append(b, scratch, min(n, limit - b.len))
+    true
+}
+
+fn pump_data(p: *Child, scratch: *u8) -> bool {
+    if p.input >= 0 && p.tx.len > p.sent {
+        let n = linux.os_write(p.input, p.tx.data + p.sent, p.tx.len - p.sent)
+        if n > 0 { p.sent += n }
+        if n == -32 { close_input(p) }
+        else if n < 0 && n != -4 && n != -11 { return false }
+        if p.sent == p.tx.len { p.tx.len = 0; p.sent = 0 }
+    }
+    if !read_some(&p.output, p.rx, MAX_PACKET, scratch) ||
+        !read_some(&p.error, p.log, 8192, scratch) { return false }
+    check_exit(p)
+    true
+}
+
+struct Watch { wake: i64, output: i64, error: i64, input: i64 }
+
+// Wait for activity, retaining partial writes and partial message frames.
+// Worker wakeups also interrupt a wait on a completely silent child.
+pub fn pump(s: *Service, p: *Child, timeout: i64, scratch: *u8) -> bool {
+    var watch = zeroed(Watch)
+    watch.wake = s.wake | (1 << 32)
+    var count = 1
+    if p != null {
+        watch.output = (p.output & 0xffffffff) | (1 << 32)
+        watch.error = (p.error & 0xffffffff) | (1 << 32)
+        count = 3
+        if p.input >= 0 && p.tx.len > p.sent {
+            watch.input = p.input | (4 << 32)
+            count = 4
+        }
+    }
+    let rc = linux.os_poll((&watch) as *i64, count, timeout)
+    if rc < 0 && rc != -4 { return false }
+    if (watch.wake >> 48) != 0 { consume_signal(s.wake) }
+    if p == null { return true }
+    pump_data(p, scratch)
+}
+
+pub fn reason(a: *Arena, p: *Child, fallback: *u8) -> *u8 {
+    if p == null || p.log.len == 0 { return fallback }
+    var n = 0
+    while n < p.log.len && n < 512 && p.log.data[n] != 10 { n += 1 }
+    if n == 0 { return fallback }
+    substring(a, p.log.data, n)
+}
+
+pub fn destroy(p: *Child) {
+    if p == null { return }
+    close_input(p)
+    if p.output >= 0 { linux.os_close(p.output) }
+    if p.error >= 0 { linux.os_close(p.error) }
+    check_exit(p)
+    if !p.exited {
+        if syscall(os.KILL, -p.pid, 15) < 0 { syscall(os.KILL, p.pid, 15) }
+        let deadline = millis() + 100
+        while !p.exited && millis() < deadline {
+            linux.os_poll(null, 0, 5)
+            check_exit(p)
+        }
+        if !p.exited {
+            if syscall(os.KILL, -p.pid, 9) < 0 { syscall(os.KILL, p.pid, 9) }
+            while linux.os_wait(p.pid, &p.status) == -4 {}
+        }
+    }
+    release(p.mem)
+}

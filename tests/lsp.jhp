@@ -1,0 +1,51 @@
+import "@std/arena.jhp" { arena, release }
+import "@std/bytes.jhp" { equal }
+import "@std/io.jhp" { put }
+import "@libjihoop/linux.jhp" { os_poll }
+import "@tui/tui.jhp" as ui
+import "../src/lsp.jhp" as lsp
+import "../src/channel.jhp" as ch
+import "../src/document.jhp" as doc
+import "../src/process.jhp" as proc
+
+fn wait(s: *ch.Service, kind: i64, text: *u8) -> bool {
+    let until = ui.millis() + 5000
+    while ui.millis() < until {
+        let m = ch.receive(&s.results)
+        if m == null { os_poll(null, 0, 2); continue }
+        if m.kind == ch.STATUS && equal(m.text, "LSP starting") { release(m.mem); continue }
+        let ok = m.kind == kind && (text == null || (m.text != null && equal(m.text, text)))
+        if !ok && m.text != null { put(2, m.text) }
+        release(m.mem)
+        return ok
+    }
+    false
+}
+
+fn main(argc: i64, argv: **u8) -> i64 {
+    let a = arena()
+    var service = zeroed(ch.Service)
+    var config = zeroed(ch.Config)
+    var term = zeroed(ui.Session)
+    config.env = argv + argc + 1
+    config.term = &term
+    config.cwd = "/tmp"
+    config.server = proc.args(a, 2)
+    config.server[0] = "python3"
+    config.server[1] = "tests/server.py"
+    if !ch.start(a, &service, &config, lsp.worker) { return 1 }
+    let d = doc.create(a, "/tmp/a 한글.jhp", "a한🐇", 8)
+    doc.set_point(d, 8)
+    ch.submit(&service, ch.snapshot(ch.HOVER, d))
+    if !wait(&service, ch.STATUS, "LSP ready") { return 2 }
+    if !wait(&service, ch.INFO, "Symbol at 4") { return 3 }
+    doc.replace(d, "o", 1, true)
+    ch.submit(&service, ch.snapshot(ch.SAVE, d))
+    ch.submit(&service, ch.snapshot(ch.COMPLETE, d))
+    if !wait(&service, ch.DIAGNOSTICS, "Current diagnostic") { return 4 }
+    if !wait(&service, ch.SUGGEST, null) { return 5 }
+    ch.stop(&service)
+    if !ch.join(&service) { return 6 }
+    release(a)
+    0
+}

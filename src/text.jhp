@@ -1,0 +1,130 @@
+import "@std/arena.jhp" { Arena, Buffer, append, push, join, substring }
+import "@std/bytes.jhp" { length, equal }
+import "@tui/tui.jhp" as ui
+
+pub fn min(x: i64, y: i64) -> i64 { if x < y { x } else { y } }
+pub fn max(x: i64, y: i64) -> i64 { if x > y { x } else { y } }
+pub fn clamp(x: i64, lo: i64, hi: i64) -> i64 { max(lo, min(hi, x)) }
+pub fn add(b: *Buffer, s: *u8) { append(b, s, length(s)) }
+pub fn finish(b: *Buffer) -> *u8 { push(b, 0); b.data }
+
+pub fn starts(s: *u8, prefix: *u8) -> bool {
+    var i = 0
+    while prefix[i] != 0 {
+        if s[i] != prefix[i] { return false }
+        i += 1
+    }
+    true
+}
+
+pub fn ends(s: *u8, suffix: *u8) -> bool {
+    let p = length(s) - length(suffix)
+    p >= 0 && equal(s + p, suffix)
+}
+
+pub fn base(path: *u8) -> *u8 {
+    var i = length(path)
+    while i > 0 && path[i - 1] != '/' { i -= 1 }
+    path + i
+}
+
+pub fn dir(a: *Arena, path: *u8) -> *u8 {
+    var n = length(path)
+    while n > 0 && path[n - 1] != '/' { n -= 1 }
+    if n <= 1 { return if n == 0 { "." } else { "/" } }
+    substring(a, path, n - 1)
+}
+
+pub fn resolve(a: *Arena, path: *u8, cwd: *u8) -> *u8 {
+    if path[0] == '/' { return substring(a, path, length(path)) }
+    var start = 0
+    while starts(path + start, "./") { start += 2 }
+    if equal(cwd, "/") { return join(a, cwd, path + start) }
+    join(a, cwd, join(a, "/", path + start))
+}
+
+pub fn env(vars: **u8, key: *u8) -> *u8 {
+    var i = 0
+    while vars[i] != null {
+        if starts(vars[i], key) { return vars[i] + length(key) }
+        i += 1
+    }
+    ""
+}
+
+pub fn valid(s: *u8, n: i64) -> bool {
+    var i = 0
+    while i < n {
+        if s[i] == 0 { return false }
+        if s[i] < 128 { i += 1 }
+        else {
+            let cp = ui.scalar(s + i, n - i)
+            if cp < 0 { return false }
+            i += ui.scalar_bytes(cp)
+        }
+    }
+    true
+}
+
+pub fn lower(x: i64) -> i64 {
+    if x >= 65 && x <= 90 { return x + 32 }
+    x
+}
+
+pub fn word(x: i64) -> bool {
+    let c = lower(x)
+    (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 || c >= 128
+}
+
+pub fn matches(s: *u8, pattern: *u8) -> bool {
+    var p = 0
+    while s[p] != 0 {
+        var k = 0
+        while pattern[k] != 0 && lower(pattern[k] as i64) == lower(s[p + k] as i64) { k += 1 }
+        if pattern[k] == 0 { return true }
+        p += 1
+    }
+    pattern[0] == 0
+}
+
+pub fn cells(s: *u8, n: i64) -> i64 {
+    var p = 0
+    var col = 0
+    while p < n {
+        if s[p] == 9 { col += 4 - col % 4; p += 1 }
+        else {
+            let g = ui.glyph(s + p, n - p)
+            col += g.cells
+            p += g.bytes
+        }
+    }
+    col
+}
+
+pub fn byte_at(s: *u8, n: i64, target: i64) -> i64 {
+    var p = 0
+    var col = 0
+    while p < n && col < target {
+        let g = ui.glyph(s + p, n - p)
+        col += if s[p] == 9 { 4 - col % 4 } else { g.cells }
+        if col > target { break }
+        p += g.bytes
+    }
+    p
+}
+
+pub fn language(path: *u8) -> *u8 {
+    if ends(path, ".jhp") { return "jihoop" }
+    if ends(path, ".md") { return "markdown" }
+    if ends(path, ".org") { return "org" }
+    if ends(path, ".py") { return "python" }
+    if ends(path, ".rs") { return "rust" }
+    if ends(path, ".c") || ends(path, ".h") { return "c" }
+    if ends(path, ".cpp") { return "cpp" }
+    if ends(path, ".ts") { return "typescript" }
+    if ends(path, ".js") || ends(path, ".mjs") { return "javascript" }
+    if ends(path, ".go") { return "go" }
+    if ends(path, ".json") { return "json" }
+    if ends(path, ".lean") { return "lean4" }
+    "text"
+}

@@ -1,0 +1,250 @@
+// JSON-RPC framing and LSP coordinates, used only on the language thread.
+import "@std/arena.jhp" { Arena, Buffer, buffer, push, append }
+import "@std/bytes.jhp" { length }
+import "@libjihoop/linux.jhp" { os_id }
+import "@tui/tui.jhp" as ui
+import "json.jhp" as j
+import "process.jhp" as proc
+import "rope.jhp" as rope
+import "text.jhp" as txt
+import "channel.jhp" as ch
+import "document.jhp" as doc
+
+fn header(s: *u8, n: i64) -> bool {
+    if n < 15 { return false }
+    let key = "content-length:"
+    var i = 0
+    while i < 15 {
+        if txt.lower(s[i] as i64) != key[i] as i64 { return false }
+        i += 1
+    }
+    true
+}
+
+// Return zero for an incomplete frame and -1 for malformed input.
+pub fn frame(b: *Buffer, body: *i64) -> i64 {
+    var start = 0
+    var p = 0
+    var bytes = -1
+    while p + 1 < b.len && p < 8192 {
+        if b.data[p] != 13 || b.data[p + 1] != 10 { p += 1; continue }
+        if start == p {
+            if bytes <= 0 || bytes > proc.MAX_PACKET - p - 2 { return -1 }
+            *body = p + 2
+            if p + 2 + bytes > b.len { return 0 }
+            return p + 2 + bytes
+        }
+        if header(b.data + start, p - start) {
+            if bytes >= 0 { return -1 }
+            var pos = start + 15
+            while pos < p && (b.data[pos] == 32 || b.data[pos] == 9) { pos += 1 }
+            bytes = 0
+            while pos < p && b.data[pos] >= 48 && b.data[pos] <= 57 {
+                bytes = bytes * 10 + b.data[pos] as i64 - 48
+                if bytes > proc.MAX_PACKET { return -1 }
+                pos += 1
+            }
+            while pos < p && (b.data[pos] == 32 || b.data[pos] == 9) { pos += 1 }
+            if pos != p || bytes == 0 { return -1 }
+        }
+        p += 2
+        start = p
+    }
+    if p >= 8192 { return -1 }
+    0
+}
+
+pub fn send(p: *proc.Child, b: *Buffer) -> bool {
+    if p.tx.len + b.len + 64 > proc.MAX_PACKET { return false }
+    j.raw(p.tx, "Content-Length: ")
+    j.number(p.tx, b.len)
+    j.raw(p.tx, "\r\n\r\n")
+    append(p.tx, b.data, b.len)
+    true
+}
+
+pub fn uri(a: *Arena, path: *u8) -> *u8 {
+    let b = buffer(a)
+    let hex = "0123456789ABCDEF"
+    j.raw(b, "file://")
+    var i = 0
+    while path[i] != 0 {
+        let x = path[i] as i64
+        if (x < 128 && txt.word(x)) || x == 45 || x == 46 || x == 47 || x == 126 {
+            push(b, x)
+        } else {
+            push(b, 37)
+            push(b, hex[x >> 4] as i64)
+            push(b, hex[x & 15] as i64)
+        }
+        i += 1
+    }
+    txt.finish(b)
+}
+
+pub fn units(text: *u8, n: i64) -> i64 {
+    var i = 0
+    var total = 0
+    while i < n {
+        let cp = ui.scalar(text + i, n - i)
+        total += if cp >= 65536 { 2 } else { 1 }
+        i += ui.scalar_bytes(cp)
+    }
+    total
+}
+
+pub fn offset(a: *Arena, root: *rope.Node, line: i64, character: i64) -> i64 {
+    let r = txt.clamp(line, 0, rope.breaks(root))
+    let start = rope.start(root, r)
+    let bytes = rope.end(root, r) - start
+    if character <= 0 { return start }
+    if character >= bytes { return start + bytes }
+    if rope.plain(root, start, start + character) { return start + character }
+    // Each UTF-16 unit needs at most three UTF-8 bytes. Keep one
+    // extra scalar available when a position splits a surrogate pair.
+    let n = txt.min(bytes, character * 3 + 4)
+    let data = rope.slice(a, root, start, start + n)
+    var at = 0
+    var u = 0
+    while at < n && u < character {
+        let cp = ui.scalar(data + at, n - at)
+        u += if cp >= 65536 { 2 } else { 1 }
+        if u > character { break }
+        at += ui.scalar_bytes(cp)
+    }
+    start + at
+}
+
+pub fn character(a: *Arena, root: *rope.Node, row: i64, at: i64) -> i64 {
+    let start = rope.start(root, row)
+    if rope.plain(root, start, at) { return at - start }
+    units(rope.slice(a, root, start, at), at - start)
+}
+
+fn position(b: *Buffer, root: *rope.Node, at: i64) {
+    let row = rope.line(root, at)
+    j.raw(b, `{"line":`)
+    j.number(b, row)
+    j.raw(b, `,"character":`)
+    j.number(b, character(b.arena, root, row, at))
+    push(b, 125)
+}
+
+fn call(a: *Arena, method: *u8, id: i64) -> *Buffer {
+    let b = buffer(a)
+    j.raw(b, `{"jsonrpc":"2.0","method":`)
+    j.quote(b, method)
+    if id >= 0 { j.raw(b, `,"id":`); j.number(b, id) }
+    j.raw(b, `,"params":`)
+    b
+}
+
+pub fn initialize(p: *proc.Child, a: *Arena, config: *ch.Config) -> bool {
+    let b = call(a, "initialize", 1)
+    j.raw(b, `{"processId":`)
+    j.number(b, os_id())
+    j.raw(b, `,"clientInfo":{"name":"Quill"},"rootUri":`)
+    j.quote(b, uri(a, config.cwd))
+    j.raw(b, `,"capabilities":{"general":{"positionEncodings":["utf-16"]},`)
+    j.raw(b, `"textDocument":{"synchronization":{"didSave":true},`)
+    j.raw(b, `"publishDiagnostics":{"versionSupport":true},`)
+    j.raw(b, `"completion":{"completionItem":{"snippetSupport":false}},`)
+    j.raw(b, `"hover":{"contentFormat":["plaintext","markdown"]}}}}}`)
+    send(p, b)
+}
+
+pub fn simple(p: *proc.Child, a: *Arena, method: *u8, id: i64, params: *u8) -> bool {
+    let b = call(a, method, id)
+    j.raw(b, params)
+    push(b, 125)
+    send(p, b)
+}
+
+fn document(b: *Buffer, path: *u8) {
+    j.raw(b, `{"textDocument":{"uri":`)
+    j.quote(b, path)
+}
+
+fn contents(b: *Buffer, root: *rope.Node) {
+    let n = rope.size(root)
+    j.quoted(b, rope.slice(b.arena, root, 0, n), n)
+}
+
+pub fn open(p: *proc.Child, a: *Arena, path: *u8, lang: *u8, version: i64, root: *rope.Node) -> bool {
+    let b = call(a, "textDocument/didOpen", -1)
+    document(b, path)
+    j.raw(b, `,"languageId":`)
+    j.quote(b, lang)
+    j.raw(b, `,"version":`)
+    j.number(b, version)
+    j.raw(b, `,"text":`)
+    contents(b, root)
+    j.raw(b, "}}}")
+    send(p, b)
+}
+
+pub struct Edit { start: i64, old_end: i64, end: i64 }
+
+pub fn difference(old: *rope.Node, root: *rope.Node) -> Edit {
+    let n = rope.size(old)
+    let m = rope.size(root)
+    let limit = txt.min(n, m)
+    var edit = zeroed(Edit)
+    var first = rope.common(old, root, limit, false)
+    while first > 0 && (!doc.boundary(old, first) || !doc.boundary(root, first)) { first -= 1 }
+    var last = rope.common(old, root, limit - first, true)
+    while last > 0 && (!doc.boundary(old, n - last) || !doc.boundary(root, m - last)) { last -= 1 }
+    edit.start = first
+    edit.old_end = n - last
+    edit.end = m - last
+    edit
+}
+
+pub fn change(p: *proc.Child, a: *Arena, path: *u8, version: i64, old: *rope.Node,
+              root: *rope.Node, incremental: bool) -> bool {
+    let b = call(a, "textDocument/didChange", -1)
+    document(b, path)
+    j.raw(b, `,"version":`)
+    j.number(b, version)
+    j.raw(b, `},"contentChanges":[{`)
+    if incremental {
+        let edit = difference(old, root)
+        j.raw(b, `"range":{"start":`)
+        position(b, old, edit.start)
+        j.raw(b, `,"end":`)
+        position(b, old, edit.old_end)
+        j.raw(b, `},"text":`)
+        j.quoted(b, rope.slice(a, root, edit.start, edit.end), edit.end - edit.start)
+    } else {
+        j.raw(b, `"text":`)
+        contents(b, root)
+    }
+    j.raw(b, "}]}}")
+    send(p, b)
+}
+
+pub fn save(p: *proc.Child, a: *Arena, path: *u8, root: *rope.Node, include_text: bool) -> bool {
+    let b = call(a, "textDocument/didSave", -1)
+    document(b, path)
+    push(b, 125)
+    if include_text { j.raw(b, `,"text":`); contents(b, root) }
+    j.raw(b, "}}")
+    send(p, b)
+}
+
+pub fn close(p: *proc.Child, a: *Arena, path: *u8) -> bool {
+    let b = call(a, "textDocument/didClose", -1)
+    document(b, path)
+    j.raw(b, "}}}")
+    send(p, b)
+}
+
+pub fn query(p: *proc.Child, a: *Arena, path: *u8, job: *ch.Message, id: i64) -> bool {
+    let method = if job.kind == ch.HOVER { "textDocument/hover" } else { "textDocument/completion" }
+    let b = call(a, method, id)
+    document(b, path)
+    j.raw(b, `},"position":`)
+    position(b, job.root, job.point)
+    j.raw(b, "}}")
+    send(p, b)
+}

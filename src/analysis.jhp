@@ -1,0 +1,109 @@
+// The built-in index and optional jihoop checker never wait on LSP.
+import "@std/arena.jhp" { Arena, arena, alloc, release, reset_arena, substring, join }
+import "@std/bytes.jhp" { length, equal }
+import "@tui/tui.jhp" { millis }
+import "process.jhp" as proc
+import "channel.jhp" as ch
+import "rope.jhp" as rope
+import "text.jhp" as txt
+
+fn declaration(s: *u8) -> bool {
+    if txt.starts(s, "pub ") { return true }
+    return txt.starts(s, "fn ") || txt.starts(s, "def ") || txt.starts(s, "type ") ||
+        txt.starts(s, "const ") || txt.starts(s, "struct ") || txt.starts(s, "theorem ") ||
+        txt.starts(s, "class ") || txt.starts(s, "function ") || txt.starts(s, "enum ")
+}
+
+fn index(s: *ch.Service, job: *ch.Message, a: *Arena) {
+    let m = ch.reply(ch.OUTLINE, job)
+    let n = rope.size(job.root)
+    let data = rope.slice(a, job.root, 0, n)
+    var link = &m.symbols
+    var row = 0
+    var p = 0
+    while p < n && m.count < 1024 {
+        while p < n && (data[p] == 32 || data[p] == 9) { p += 1 }
+        let begin = p
+        while p < n && data[p] != 10 { p += 1 }
+        if begin < p && (data[begin] == '*' || data[begin] == '#' || declaration(data + begin)) {
+            let item = alloc(m.mem, size_of(ch.Symbol)) as *ch.Symbol
+            var end = txt.min(begin + 160, p)
+            while end > begin && (data[end] & 192) == 128 { end -= 1 }
+            item.name = substring(m.mem, data + begin, end - begin)
+            item.line = row
+            item.point = begin
+            *link = item
+            link = &item.next
+            m.count += 1
+        }
+        p += 1
+        row += 1
+    }
+    ch.deliver(s, m)
+}
+
+fn decimal(src: *u8, at: *i64) -> i64 {
+    var result = 0
+    while src[*at] >= 48 && src[*at] <= 57 && result < 100000000 {
+        result = result * 10 + src[*at] as i64 - 48
+        *at = *at + 1
+    }
+    result
+}
+
+fn check(s: *ch.Service, job: *ch.Message, a: *Arena, data: *u8) {
+    let args = proc.args(a, 4)
+    args[0] = s.config.compiler
+    args[1] = "check"
+    args[2] = "--offline"
+    args[3] = job.path
+    let p = proc.launch(s.config, args)
+    if p == null { ch.notice(s, "Cannot start jihoop check"); return }
+    proc.close_input(p)
+    let until = millis() + 20000
+    while !ch.stopping(s) && millis() < until {
+        if !proc.pump(s, p, 30, data) { break }
+        if p.exited && p.error < 0 { break }
+    }
+    let m = ch.reply(ch.CHECKED, job)
+    m.line = -1
+    if p.exited && p.status == 0 {
+        m.text = "jihoop check passed"
+    } else {
+        m.count = 1
+        m.text = proc.reason(m.mem, p, "jihoop check failed or timed out")
+        let n = length(job.path)
+        if txt.starts(m.text, job.path) && m.text[n] == ':' {
+            var pos = n + 1
+            m.line = decimal(m.text, &pos) - 1
+            if m.text[pos] == ':' {
+                pos += 1
+                m.column = decimal(m.text, &pos) - 1
+            }
+            // The tab already identifies this file. Keep the actual
+            // diagnostic visible even under a long project path.
+            m.text = m.text + n + 1
+        }
+    }
+    ch.deliver(s, m)
+    proc.destroy(p)
+}
+
+pub fn worker(s: *ch.Service) {
+    let a = arena()
+    let tmp = arena()
+    let data = alloc(a, 16384)
+    while !ch.stopping(s) {
+        let job = ch.receive(&s.jobs)
+        if job == null {
+            proc.pump(s, null, -1, data)
+            continue
+        }
+        reset_arena(tmp)
+        if job.kind == ch.CHECK { check(s, job, tmp, data) }
+        else { index(s, job, tmp) }
+        ch.discard(job)
+    }
+    release(tmp)
+    release(a)
+}

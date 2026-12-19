@@ -1,0 +1,273 @@
+// Small JSON reader shared by the extension SDK and LSP transport.
+// All returned values belong to the caller's per-message arena.
+import "@std/arena.jhp" { Arena, Buffer, alloc, append, push, buffer, substring }
+import "@std/bytes.jhp" { length, equal }
+
+pub const STRING: i64 = 1
+pub const NUMBER: i64 = 2
+pub const OBJECT: i64 = 3
+pub const ARRAY: i64 = 4
+pub const TRUE: i64 = 5
+pub const FALSE: i64 = 6
+pub const NIL: i64 = 7
+pub const REAL: i64 = 8
+
+pub struct Value {
+    kind: i64
+    key: *u8
+    text: *u8
+    num: i64
+    first: *Value
+    next: *Value
+}
+
+pub fn get(v: *Value, key: *u8) -> *Value {
+    if v == null || v.kind != OBJECT { return null }
+    var p = v.first
+    while p != null {
+        if equal(p.key, key) { return p }
+        p = p.next
+    }
+    null
+}
+
+pub fn str(v: *Value) -> *u8 {
+    if v != null && v.kind == STRING { return v.text }
+    ""
+}
+
+pub fn field(v: *Value, key: *u8) -> *u8 { str(get(v, key)) }
+
+pub fn integer(v: *Value, fallback: i64) -> i64 {
+    if v != null && v.kind == NUMBER { return v.num }
+    fallback
+}
+
+pub fn raw(b: *Buffer, s: *u8) { append(b, s, length(s)) }
+
+fn positive(b: *Buffer, n: i64) {
+    if n <= -10 { positive(b, n / 10) }
+    push(b, 48 - n % 10)
+}
+
+pub fn number(b: *Buffer, n: i64) {
+    if n < 0 { push(b, 45); positive(b, n) }
+    else { positive(b, -n) }
+}
+
+pub fn quoted(b: *Buffer, s: *u8, len: i64) {
+    push(b, 34)
+    var i = 0
+    var begin = 0
+    let digits = "0123456789abcdef"
+    while i < len {
+        let ch = s[i] as i64
+        if ch < 32 || ch == 34 || ch == 92 {
+            append(b, s + begin, i - begin)
+            if ch < 32 {
+                raw(b, "\\u00")
+                push(b, digits[ch >> 4] as i64)
+                push(b, digits[ch & 15] as i64)
+            } else { push(b, 92); push(b, ch) }
+            begin = i + 1
+        }
+        i += 1
+    }
+    append(b, s + begin, len - begin)
+    push(b, 34)
+}
+
+pub fn quote(b: *Buffer, s: *u8) { quoted(b, s, length(s)) }
+
+struct Reader { mem: *Arena, bytes: *u8, len: i64, pos: i64, tokens: i64 }
+
+fn peek(r: *Reader) -> i64 {
+    if r.pos >= r.len { return -1 }
+    r.bytes[r.pos] as i64
+}
+
+fn take(r: *Reader, ch: i64) -> bool {
+    if peek(r) != ch { return false }
+    r.pos += 1
+    true
+}
+
+fn space(r: *Reader) {
+    while take(r, 32) || take(r, 10) || take(r, 13) || take(r, 9) {}
+}
+
+fn hex4(r: *Reader) -> i64 {
+    var n = 0
+    var i = 0
+    while i < 4 {
+        let b = peek(r)
+        if b >= 48 && b <= 57 { n = n * 16 + b - 48 }
+        else if b >= 65 && b <= 70 { n = n * 16 + b - 55 }
+        else if b >= 97 && b <= 102 { n = n * 16 + b - 87 }
+        else { return -1 }
+        r.pos += 1
+        i += 1
+    }
+    n
+}
+
+fn codepoint(b: *Buffer, cp: i64) {
+    if cp < 128 { push(b, cp); return }
+    if cp < 0x800 { push(b, 192 | (cp >> 6)) }
+    else {
+        if cp < 0x10000 { push(b, 224 | (cp >> 12)) }
+        else {
+            push(b, 240 | (cp >> 18))
+            push(b, 128 | ((cp >> 12) & 63))
+        }
+        push(b, 128 | ((cp >> 6) & 63))
+    }
+    push(b, 128 | (cp & 63))
+}
+
+fn escape(r: *Reader, b: *Buffer) -> bool {
+    let ch = peek(r)
+    if ch < 0 { return false }
+    r.pos += 1
+    if ch == 34 || ch == 92 || ch == 47 { push(b, ch) }
+    else if ch == 110 { push(b, 10) }
+    else if ch == 114 { push(b, 13) }
+    else if ch == 116 { push(b, 9) }
+    else if ch == 98 { push(b, 8) }
+    else if ch == 102 { push(b, 12) }
+    else if ch == 117 {
+        var cp = hex4(r)
+        if cp <= 0 || (cp >= 0xdc00 && cp <= 0xdfff) { return false }
+        if cp >= 0xd800 && cp < 0xdc00 {
+            if !take(r, 92) || !take(r, 117) { return false }
+            let low = hex4(r)
+            if low < 0xdc00 || low > 0xdfff { return false }
+            cp = 0x10000 + (cp - 0xd800) * 1024 + low - 0xdc00
+        }
+        codepoint(b, cp)
+    } else { return false }
+    true
+}
+
+fn string(r: *Reader) -> *u8 {
+    if !take(r, 34) { return null }
+    var b: *Buffer = null
+    var begin = r.pos
+    while r.pos < r.len {
+        let ch = r.bytes[r.pos] as i64
+        if ch < 32 { return null }
+        r.pos += 1
+        if ch == 34 || ch == 92 {
+            let n = r.pos - begin - 1
+            if b == null && ch == 34 { return substring(r.mem, r.bytes + begin, n) }
+            if b == null { b = buffer(r.mem) }
+            append(b, r.bytes + begin, n)
+            if ch == 34 { push(b, 0); return b.data }
+            if !escape(r, b) { return null }
+            begin = r.pos
+        }
+    }
+    null
+}
+
+fn digit(x: i64) -> bool { x >= 48 && x <= 57 }
+fn digits(r: *Reader) -> bool {
+    if !digit(peek(r)) { return false }
+    while digit(peek(r)) { r.pos += 1 }
+    true
+}
+
+fn numeric(r: *Reader, v: *Value) -> bool {
+    let neg = take(r, 45)
+    v.kind = NUMBER
+    if !take(r, 48) {
+        if !digit(peek(r)) { return false }
+        while digit(peek(r)) {
+            let n = peek(r) - 48
+            if v.num > 922337203685477580 || (v.num == 922337203685477580 && n > 7) {
+                v.kind = REAL
+            } else { v.num = v.num * 10 + n }
+            r.pos += 1
+        }
+    }
+    if neg { v.num = -v.num }
+    if take(r, 46) {
+        v.kind = REAL
+        if !digits(r) { return false }
+    }
+    if take(r, 69) || take(r, 101) {
+        v.kind = REAL
+        if !take(r, 43) { take(r, 45) }
+        if !digits(r) { return false }
+    }
+    true
+}
+
+fn literal(r: *Reader, word: *u8) -> bool {
+    var i = 0
+    while word[i] != 0 {
+        if !take(r, word[i] as i64) { return false }
+        i += 1
+    }
+    true
+}
+
+fn value(r: *Reader, depth: i64) -> *Value {
+    if depth > 72 || r.tokens >= 262144 { return null }
+    r.tokens += 1
+    space(r)
+    let v = alloc(r.mem, size_of(Value)) as *Value
+    let ch = peek(r)
+    if ch == 123 || ch == 91 {
+        r.pos += 1
+        let object = ch == 123
+        v.kind = if object { OBJECT } else { ARRAY }
+        let stop = if object { 125 } else { 93 }
+        space(r)
+        if take(r, stop) { return v }
+        var link = &v.first
+        while true {
+            var name: *u8 = null
+            if object {
+                space(r)
+                name = string(r)
+                if name == null { return null }
+                space(r)
+                if !take(r, 58) { return null }
+            }
+            let item = value(r, depth + 1)
+            if item == null { return null }
+            item.key = name
+            *link = item
+            link = &item.next
+            space(r)
+            if take(r, stop) { break }
+            if !take(r, 44) { return null }
+        }
+    } else if ch == 34 {
+        v.kind = STRING
+        v.text = string(r)
+        if v.text == null { return null }
+    } else if ch == 116 {
+        v.kind = TRUE
+        if !literal(r, "true") { return null }
+    } else if ch == 102 {
+        v.kind = FALSE
+        if !literal(r, "false") { return null }
+    } else if ch == 110 {
+        v.kind = NIL
+        if !literal(r, "null") { return null }
+    } else if !numeric(r, v) { return null }
+    v
+}
+
+pub fn parse(a: *Arena, s: *u8, n: i64) -> *Value {
+    var r = zeroed(Reader)
+    r.mem = a
+    r.bytes = s
+    r.len = n
+    let result = value(&r, 0)
+    space(&r)
+    if r.pos != n { return null }
+    result
+}

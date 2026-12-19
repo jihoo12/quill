@@ -1,0 +1,183 @@
+// Quill's small, stateful extension SDK. Register commands once, then
+// return exactly one action for each request. No terminal access needed.
+import "@std/arena.jhp" { Arena, arena, alloc, reset_arena, buffer, Buffer, append, push }
+import "@std/bytes.jhp" { length }
+import "@std/io.jhp" { write_all }
+import "@libjihoop/linux.jhp" { os_read }
+import "src/json.jhp" as json
+
+pub struct Editor {
+    // Request fields and mem live until the next call to next().
+    mem: *Arena
+    command: *u8
+    path: *u8
+    language: *u8
+    text: *u8
+    size: i64
+    point: i64
+    mark: i64
+    // Null on the first invocation. On resumption this is the entered
+    // text or selected label. A menu also returns the chosen id.
+    answer: *u8
+    choice: i64
+    // Internal transport state
+    wire: *Buffer
+    count: i64
+    options: *Buffer
+    items: i64
+}
+
+pub fn editor() -> *Editor {
+    let a = arena()
+    let e = alloc(a, size_of(Editor)) as *Editor
+    e.mem = arena()
+    e.wire = buffer(a)
+    json.raw(e.wire, "{\"api\":1,\"entries\":[")
+    e
+}
+
+fn register(e: *Editor, kind: *u8, name: *u8, key: *u8, help: *u8, language: *u8) {
+    let b = e.wire
+    if e.count > 0 { push(b, 44) }
+    e.count += 1
+    json.raw(b, "{\"kind\":")
+    json.quote(b, kind)
+    json.raw(b, ",\"name\":")
+    json.quote(b, name)
+    json.raw(b, ",\"key\":")
+    json.quote(b, key)
+    json.raw(b, ",\"help\":")
+    json.quote(b, help)
+    if language[0] != 0 {
+        json.raw(b, ",\"language\":")
+        json.quote(b, language)
+    }
+    push(b, 125)
+}
+
+pub fn command(e: *Editor, name: *u8, key: *u8, help: *u8) {
+    register(e, "command", name, key, help, "")
+}
+
+pub fn bind(e: *Editor, key: *u8, name: *u8) { register(e, "bind", name, key, "", "") }
+pub fn bind_for(e: *Editor, language: *u8, key: *u8, name: *u8) {
+    register(e, "local", name, key, "", language)
+}
+pub fn hook(e: *Editor, event: *u8, name: *u8) { register(e, "hook", name, event, "", "") }
+
+fn send(b: *Buffer) -> bool {
+    push(b, 10)
+    write_all(1, b.data, b.len)
+}
+
+pub fn ready(e: *Editor) -> bool {
+    json.raw(e.wire, "]}")
+    send(e.wire)
+}
+
+pub fn next(e: *Editor) -> bool {
+    reset_arena(e.mem)
+    e.options = null
+    e.items = 0
+    e.answer = null
+    e.choice = -1
+    let b = buffer(e.mem)
+    let block = alloc(e.mem, 16384)
+    while b.len < 33554432 {
+        let n = os_read(0, block, 16384)
+        if n == -4 { continue }
+        if n <= 0 { return false }
+        append(b, block, n)
+        if block[n - 1] == 10 {
+            let v = json.parse(e.mem, b.data, b.len)
+            if v == null || v.kind != json.OBJECT { return false }
+            e.command = json.field(v, "command")
+            e.path = json.field(v, "path")
+            e.language = json.field(v, "language")
+            e.text = json.field(v, "text")
+            e.size = length(e.text)
+            e.point = json.integer(json.get(v, "point"), 0)
+            e.mark = json.integer(json.get(v, "mark"), -1)
+            if json.get(v, "answer") != null {
+                e.answer = json.field(v, "answer")
+                e.choice = json.integer(json.get(v, "choice"), -1)
+            }
+            return e.point >= 0 && e.point <= e.size
+        }
+    }
+    false
+}
+
+pub fn line_start(e: *Editor) -> i64 {
+    var p = e.point
+    while p > 0 && e.text[p - 1] != 10 { p -= 1 }
+    p
+}
+
+pub fn line_end(e: *Editor) -> i64 {
+    var p = e.point
+    while p < e.size && e.text[p] != 10 { p += 1 }
+    if p > 0 && e.text[p - 1] == 13 { p -= 1 }
+    p
+}
+
+pub fn newline(e: *Editor) -> *u8 {
+    var p = 0
+    while p < e.size && e.text[p] != 10 { p += 1 }
+    if p < e.size && p > 0 && e.text[p - 1] == 13 { return "\r\n" }
+    "\n"
+}
+
+fn action(e: *Editor, name: *u8, start: i64, end: i64, data: *u8) {
+    let b = buffer(e.mem)
+    json.raw(b, "{\"action\":")
+    json.quote(b, name)
+    json.raw(b, ",\"start\":")
+    json.number(b, start)
+    json.raw(b, ",\"end\":")
+    json.number(b, end)
+    json.raw(b, ",\"text\":")
+    json.quote(b, data)
+    push(b, 125)
+    send(b)
+}
+
+pub fn replace(e: *Editor, start: i64, end: i64, text: *u8) {
+    action(e, "replace", start, end, text)
+}
+
+pub fn insert(e: *Editor, text: *u8) { replace(e, e.point, e.point, text) }
+pub fn move(e: *Editor, point: i64) { action(e, "move", point, point, "") }
+pub fn message(e: *Editor, text: *u8) { action(e, "message", 0, 0, text) }
+pub fn execute(e: *Editor, name: *u8) { action(e, "execute", 0, 0, name) }
+pub fn done(e: *Editor) { action(e, "done", 0, 0, "") }
+
+pub fn ask(e: *Editor, title: *u8) { action(e, "ask", 0, 0, title) }
+
+// Collect suggestions, then call choose once to present the menu. Like
+// ask, it returns immediately. The answer arrives through the next loop.
+pub fn option(e: *Editor, id: i64, label: *u8, detail: *u8) {
+    if e.items >= 1024 { return }
+    if e.options == null { e.options = buffer(e.mem) }
+    let b = e.options
+    if e.items > 0 { push(b, 44) }
+    e.items += 1
+    json.raw(b, "{\"id\":")
+    json.number(b, id)
+    json.raw(b, ",\"label\":")
+    json.quote(b, label)
+    json.raw(b, ",\"detail\":")
+    json.quote(b, detail)
+    push(b, 125)
+}
+
+pub fn choose(e: *Editor, title: *u8) {
+    if e.items == 0 { message(e, "No choices"); return }
+    let b = buffer(e.mem)
+    json.raw(b, "{\"action\":\"choose\",\"text\":")
+    json.quote(b, title)
+    json.raw(b, ",\"items\":[")
+    append(b, e.options.data, e.options.len)
+    json.raw(b, "]}")
+    send(b)
+}

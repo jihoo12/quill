@@ -1,0 +1,133 @@
+// An init file is a persistent jihoop program. Its replacement starts
+// independently. Keep the old process until the whole new map validates.
+import "@std/arena.jhp" { Arena, arena, alloc, release, join, reset_arena, substring }
+import "@std/bytes.jhp" { length }
+import "@tui/tui.jhp" { millis }
+import "process.jhp" as proc
+import "channel.jhp" as ch
+import "commands.jhp" as cmd
+import "rope.jhp" as rope
+import "json.jhp" as json
+import "text.jhp" as txt
+
+fn read(s: *ch.Service, p: *proc.Child, data: *u8, response: *ch.Message, limit: i64) -> bool {
+    let end = millis() + limit
+    var i = 0
+    while !ch.stopping(s) && millis() < end {
+        while i < p.rx.len {
+            if p.rx.data[i] == 10 {
+                if i + 1 != p.rx.len || !txt.valid(p.rx.data, i) { return false }
+                response.value = json.parse(response.mem, p.rx.data, i)
+                p.rx.len = 0
+                return response.value != null && response.value.kind == json.OBJECT
+            }
+            i += 1
+        }
+        if p.output < 0 || !proc.pump(s, p, 80, data) { return false }
+    }
+    false
+}
+
+fn load(s: *ch.Service, tmp: *Arena, data: *u8, version: i64) -> *proc.Child {
+    let config = s.config
+    if config.init == null {
+        ch.notice(s, "Set --init FILE.jhp to load extensions")
+        return null
+    }
+    let argv = proc.args(tmp, 4)
+    argv[0] = config.compiler
+    argv[1] = "run"
+    argv[2] = "--offline"
+    argv[3] = config.init
+    let candidate = proc.launch(config, argv)
+    if candidate == null { ch.notice(s, "Cannot start jihoop to load the init file"); return null }
+    let next = ch.message(ch.REGISTER)
+    next.generation = version
+    if read(s, candidate, data, next, 10000) {
+        next.commands = cmd.install(next.mem, next.value, version)
+    }
+    if next.commands == null {
+        let error = proc.reason(tmp, candidate, "Invalid registration or startup timed out")
+        ch.notice(s, join(tmp, "Extension load failed. ", error))
+        release(next.mem)
+        proc.destroy(candidate)
+        return null
+    }
+    ch.deliver(s, next)
+    candidate
+}
+
+fn invoke(s: *ch.Service, p: *proc.Child, job: *ch.Message, tmp: *Arena, data: *u8) -> bool {
+    let b = p.tx
+    json.raw(b, "{\"command\":")
+    json.quote(b, job.name)
+    if job.text != null {
+        json.raw(b, ",\"answer\":")
+        json.quote(b, job.text)
+        json.raw(b, ",\"choice\":")
+        json.number(b, job.choice)
+    }
+    json.raw(b, ",\"path\":")
+    json.quote(b, job.path)
+    json.raw(b, ",\"language\":")
+    json.quote(b, job.language)
+    json.raw(b, ",\"point\":")
+    json.number(b, job.point)
+    json.raw(b, ",\"mark\":")
+    json.number(b, job.mark)
+    json.raw(b, ",\"text\":")
+    let len = rope.size(job.root)
+    json.quoted(b, rope.slice(tmp, job.root, 0, len), len)
+    json.raw(b, "}\n")
+    if b.len > proc.MAX_PACKET { b.len = 0; ch.notice(s, "Buffer too large for extension"); return true }
+    let response = ch.reply(ch.EFFECT, job)
+    if read(s, p, data, response, 5000) {
+        response.name = substring(response.mem, job.name, length(job.name))
+        ch.deliver(s, response)
+        return true
+    }
+    let error = proc.reason(tmp, p, "Invalid response or extension timed out")
+    ch.notice(s, join(tmp, "Extension stopped. ", error))
+    release(response.mem)
+    false
+}
+
+pub fn worker(s: *ch.Service) {
+    let a = arena()
+    let data = alloc(a, 16384)
+    let tmp = arena()
+    var running: *proc.Child = null
+    var version = 0
+    while !ch.stopping(s) {
+        let job = ch.receive(&s.jobs)
+        if job == null {
+            let ok = proc.pump(s, running, -1, data)
+            if running != null && (!ok || running.output < 0 || running.rx.len != 0) {
+                ch.notice(s, proc.reason(tmp, running, "Extension exited or sent unsolicited output"))
+                proc.destroy(running)
+                running = null
+            }
+            continue
+        }
+        reset_arena(tmp)
+        if job.kind == ch.RELOAD {
+            let next = load(s, tmp, data, version + 1)
+            if next != null {
+                version += 1
+                proc.destroy(running)
+                running = next
+            }
+        } else if job.kind == ch.INVOKE {
+            if running == null { ch.notice(s, "Extension inactive. Use reload-extensions") }
+            else if job.generation != version { ch.notice(s, "Extension changed. Run the command again") }
+            else if !invoke(s, running, job, tmp, data) {
+                proc.destroy(running)
+                running = null
+            }
+        }
+        ch.discard(job)
+    }
+    proc.destroy(running)
+    release(tmp)
+    release(a)
+}

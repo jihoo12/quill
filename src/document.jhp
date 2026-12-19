@@ -1,0 +1,206 @@
+import "@std/arena.jhp" { Arena, arena, alloc, substring }
+import "@std/bytes.jhp" { length }
+import "@tui/tui.jhp" as ui
+import "text.jhp" as txt
+import "rope.jhp" as rope
+import "history.jhp" as hist
+
+pub const MAX_SIZE: i64 = 16 * 1024 * 1024
+
+pub struct Stamp {
+    exists: bool
+    dev: i64
+    inode: i64
+    size: i64
+    mode: i64
+    links: i64
+    modified: i64
+    nanos: i64
+    changed: i64
+    change_ns: i64
+}
+
+pub struct Doc {
+    next: *Doc
+    owner: *Arena
+    store: *hist.Store
+    path: *u8
+    name: *u8
+    language: *u8
+    stamp: Stamp
+    root: *rope.Node
+    saved: *rope.Node
+    rev: i64
+    point: i64
+    mark: i64
+    goal: i64
+    top: i64
+    left: i64
+    undo: *hist.Step
+    redo: *hist.Step
+    typing: bool
+    eol: *u8
+}
+
+pub fn identify(d: *Doc, path: *u8) {
+    d.path = substring(d.owner, path, length(path))
+    d.name = if path[0] == 0 { "*scratch*" } else { txt.base(d.path) }
+    d.language = txt.language(d.path)
+}
+
+pub fn create(owner: *Arena, path: *u8, data: *u8, len: i64) -> *Doc {
+    let a = arena()
+    return from_bytes(owner, a, path, substring(a, data, len), len)
+}
+
+pub fn from_bytes(owner: *Arena, a: *Arena, path: *u8, data: *u8, len: i64) -> *Doc {
+    let d = alloc(owner, size_of(Doc)) as *Doc
+    d.owner = owner
+    d.store = hist.create(a)
+    identify(d, path)
+    d.mark = -1
+    d.goal = -1
+    d.rev = 1
+    d.root = rope.build(a, data, len)
+    d.saved = d.root
+    d.eol = "\n"
+    if rope.breaks(d.root) > 0 && rope.at(d.root, rope.start(d.root, 1) - 2) == 13 { d.eol = "\r\n" }
+    d
+}
+
+pub fn compact(d: *Doc, retired: **hist.Store, tmp: *Arena) {
+    if d.store.edits < 8192 && d.store.added < 32 * 1024 * 1024 { return }
+    let c = hist.begin(tmp)
+    d.root = hist.root(c, d.root)
+    d.saved = hist.root(c, d.saved)
+    d.undo = hist.steps(c, d.undo)
+    d.redo = hist.steps(c, d.redo)
+    hist.retire(retired, d.store)
+    d.store = c.dest
+}
+
+pub fn dirty(d: *Doc) -> bool { d.root != d.saved }
+pub fn row(d: *Doc) -> i64 { rope.line(d.root, d.point) }
+pub fn range_start(d: *Doc) -> i64 {
+    if d.mark >= 0 { return txt.min(d.mark, d.point) }
+    d.point
+}
+pub fn range_end(d: *Doc) -> i64 { txt.max(d.point, d.mark) }
+
+pub fn set_point(d: *Doc, p: i64) {
+    d.point = txt.clamp(p, 0, rope.size(d.root))
+    d.goal = -1
+    d.typing = false
+}
+
+pub fn boundary(root: *rope.Node, p: i64) -> bool {
+    if p < 0 || p > rope.size(root) { return false }
+    let ch = rope.at(root, p)
+    if ch == 10 && rope.at(root, p - 1) == 13 { return false }
+    ch < 0 || (ch & 192) != 128
+}
+
+fn snapshot(d: *Doc, list: *hist.Step) -> *hist.Step {
+    let s = alloc(d.store.mem, size_of(hist.Step)) as *hist.Step
+    s.root = d.root
+    s.point = d.point
+    s.previous = list
+    s
+}
+
+// Revisions increase even on undo. A late response cannot match a
+// document just because the user returned to the same cursor position.
+pub fn edit(d: *Doc, start: i64, stop: i64, s: *u8, n: i64, typing: bool) -> bool {
+    if stop < start || !boundary(d.root, start) || !boundary(d.root, stop) ||
+        n < 0 || n > MAX_SIZE || rope.size(d.root) - (stop - start) + n > MAX_SIZE ||
+        !txt.valid(s, n) { return false }
+    if n == 0 && stop == start { return true }
+    if !typing || !d.typing || d.point != start || start != stop {
+        d.undo = snapshot(d, d.undo)
+    }
+    d.redo = null
+    d.store.edits += 1
+    d.store.added += n
+    d.root = rope.splice(d.store.mem, d.root, start, stop, s, n)
+    d.rev += 1
+    d.mark = -1
+    set_point(d, start + n)
+    if !boundary(d.root, d.point) { d.point += 1 }
+    d.typing = typing
+    true
+}
+
+pub fn replace(d: *Doc, s: *u8, n: i64, typing: bool) -> bool {
+    edit(d, range_start(d), range_end(d), s, n, typing)
+}
+
+pub fn history(d: *Doc, redo: bool) -> bool {
+    let step = if redo { d.redo } else { d.undo }
+    if step == null { return false }
+    if redo {
+        d.undo = snapshot(d, d.undo)
+        d.redo = step.previous
+    } else {
+        d.redo = snapshot(d, d.redo)
+        d.undo = step.previous
+    }
+    d.root = step.root
+    d.rev += 1
+    d.mark = -1
+    set_point(d, step.point)
+    true
+}
+
+pub fn column(a: *Arena, d: *Doc) -> i64 {
+    let start = rope.start(d.root, row(d))
+    if rope.plain(d.root, start, d.point) { return d.point - start }
+    txt.cells(rope.slice(a, d.root, start, d.point), d.point - start)
+}
+
+pub fn vertical(a: *Arena, d: *Doc, delta: i64) {
+    if d.goal < 0 { d.goal = column(a, d) }
+    let r = txt.clamp(row(d) + delta, 0, rope.breaks(d.root))
+    let start = rope.start(d.root, r)
+    let stop = rope.end(d.root, r)
+    if rope.plain(d.root, start, stop) { d.point = txt.min(stop, start + d.goal) }
+    else {
+        let data = rope.slice(a, d.root, start, stop)
+        d.point = start + txt.byte_at(data, stop - start, d.goal)
+    }
+    d.typing = false
+}
+
+pub fn before(a: *Arena, d: *Doc) -> i64 {
+    let p = d.point
+    if p == 0 { return 0 }
+    let b = rope.at(d.root, p - 1)
+    if b == 10 && rope.at(d.root, p - 2) == 13 { return p - 2 }
+    if b < 128 { return p - 1 }
+    let start = rope.start(d.root, row(d))
+    let s = rope.slice(a, d.root, start, p)
+    start + ui.previous(s, p - start)
+}
+
+pub fn after(a: *Arena, d: *Doc) -> i64 {
+    let p = d.point
+    let b = rope.at(d.root, p)
+    if b == -1 { return p }
+    if b == 10 { return p + 1 }
+    if b == 13 && rope.at(d.root, p + 1) == 10 { return p + 2 }
+    if b < 128 && rope.at(d.root, p + 1) < 128 { return p + 1 }
+    let end = rope.end(d.root, row(d))
+    let s = rope.slice(a, d.root, p, end)
+    p + ui.glyph(s, end - p).bytes
+}
+
+pub fn word(d: *Doc, forward: bool) {
+    var p = d.point
+    if forward {
+        while p < rope.size(d.root) && !txt.word(rope.at(d.root, p)) { p += 1 }
+        while txt.word(rope.at(d.root, p)) { p += 1 }
+    } else {
+        while p > 0 && !txt.word(rope.at(d.root, p - 1)) { p -= 1 }
+        while p > 0 && txt.word(rope.at(d.root, p - 1)) { p -= 1 }
+    }
+    set_point(d, p)
+}

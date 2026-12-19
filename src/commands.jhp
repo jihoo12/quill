@@ -1,0 +1,292 @@
+// The keyboard, command palette and extension hooks share command names.
+import "@std/arena.jhp" { Arena, alloc, join, substring }
+import "@std/bytes.jhp" { length, equal }
+import "@tui/tui.jhp" as ui
+import "json.jhp" as json
+import "text.jhp" as txt
+
+pub struct Command {
+    name: *u8
+    help: *u8
+    external: bool
+    next: *Command
+}
+
+struct Binding { key: *u8, name: *u8, language: *u8, next: *Binding }
+
+pub struct Map {
+    mem: *Arena
+    first: *Command
+    keys: *Binding
+    local: *Binding
+    language: *u8
+    hooks: *Binding
+    generation: i64
+}
+
+pub fn find(m: *Map, name: *u8) -> *Command {
+    var c = m.first
+    while c != null {
+        if equal(name, c.name) { return c }
+        c = c.next
+    }
+    null
+}
+
+fn link(a: *Arena, head: *Binding, key: *u8, name: *u8) -> *Binding {
+    let b = alloc(a, size_of(Binding)) as *Binding
+    b.key = key
+    b.name = name
+    b.next = head
+    b
+}
+
+fn bind(m: *Map, key: *u8, name: *u8) {
+    if key[0] != 0 { m.keys = link(m.mem, m.keys, key, name) }
+}
+
+fn add(m: *Map, name: *u8, key: *u8, help: *u8) {
+    let c = alloc(m.mem, size_of(Command)) as *Command
+    c.name = name
+    c.help = help
+    var pos = &m.first
+    while *pos != null {
+        let previous = *pos
+        var i = 0
+        while name[i] != 0 && name[i] == previous.name[i] { i += 1 }
+        if name[i] <= previous.name[i] { break }
+        pos = &previous.next
+    }
+    c.next = *pos
+    *pos = c
+    bind(m, key, name)
+}
+
+pub fn defaults(a: *Arena) -> *Map {
+    let m = alloc(a, size_of(Map)) as *Map
+    m.mem = a
+    m.language = ""
+    add(m, "execute-command", "M-x", "Run a named command")
+    bind(m, "F2", "execute-command")
+    add(m, "describe-key", "F3", "Show the command behind a key sequence")
+    add(m, "find-file", "C-x C-f", "Open or create a file")
+    add(m, "save-buffer", "C-x C-s", "Write the current buffer")
+    bind(m, "F4", "save-buffer")
+    add(m, "save-as", "C-x C-w", "Write to a new path")
+    add(m, "switch-buffer", "C-x b", "Choose an open buffer")
+    add(m, "next-buffer", "C-x Right", "Go to the next buffer")
+    bind(m, "F7", "next-buffer")
+    add(m, "previous-buffer", "C-x Left", "Go to the previous buffer")
+    add(m, "new-buffer", "C-x n", "Open a scratch buffer")
+    add(m, "split-window", "C-x 2", "Show a second buffer below this one")
+    add(m, "other-window", "C-x o", "Focus the other window")
+    add(m, "delete-other-windows", "C-x 1", "Keep only the focused window")
+    add(m, "kill-buffer", "C-x k", "Close the current buffer")
+    add(m, "quit", "C-x C-c", "Leave Quill")
+    bind(m, "C-q", "quit")
+    add(m, "undo", "C-/", "Undo the last change")
+    bind(m, "C-_", "undo")
+    bind(m, "C-z", "undo")
+    add(m, "redo", "M-_", "Redo the last undone change")
+    add(m, "forward-char", "C-f", "Move one character forward")
+    bind(m, "Right", "forward-char")
+    add(m, "backward-char", "C-b", "Move one character back")
+    bind(m, "Left", "backward-char")
+    add(m, "previous-line", "C-p", "Move up a line")
+    bind(m, "Up", "previous-line")
+    add(m, "next-line", "C-n", "Move down a line")
+    bind(m, "Down", "next-line")
+    add(m, "forward-word", "M-f", "Move to the next word end")
+    bind(m, "C-Right", "forward-word")
+    add(m, "backward-word", "M-b", "Move to the previous word start")
+    bind(m, "C-Left", "backward-word")
+    add(m, "beginning-of-line", "C-a", "Move to line start")
+    bind(m, "Home", "beginning-of-line")
+    add(m, "end-of-line", "C-e", "Move to line end")
+    bind(m, "End", "end-of-line")
+    add(m, "beginning-of-buffer", "M-<", "Move to buffer start")
+    bind(m, "C-Home", "beginning-of-buffer")
+    add(m, "end-of-buffer", "M->", "Move to buffer end")
+    bind(m, "C-End", "end-of-buffer")
+    add(m, "page-down", "C-v", "Move down one page")
+    bind(m, "PageDown", "page-down")
+    add(m, "page-up", "M-v", "Move up one page")
+    bind(m, "PageUp", "page-up")
+    add(m, "delete-backward", "Backspace", "Delete the preceding character")
+    add(m, "delete-forward", "C-d", "Delete the next character")
+    bind(m, "Delete", "delete-forward")
+    add(m, "newline", "Enter", "Split the line")
+    bind(m, "C-j", "newline")
+    add(m, "indent", "Tab", "Insert spaces to the next tab stop")
+    add(m, "set-mark", "C-Space", "Toggle the start of a selection")
+    add(m, "select-all", "C-x h", "Select the whole buffer")
+    add(m, "kill-line", "C-k", "Cut to line end")
+    add(m, "kill-region", "C-w", "Cut the selection")
+    add(m, "copy-region", "M-w", "Copy the selection")
+    add(m, "yank", "C-y", "Paste the last cut or copied text")
+    add(m, "isearch-forward", "C-s", "Incrementally find text")
+    add(m, "goto-line", "M-g g", "Jump to a line number")
+    add(m, "goto-symbol", "M-i", "Choose a heading or declaration")
+    add(m, "reload-extensions", "C-c r", "Rebuild the init file and reload its bindings")
+    add(m, "check-buffer", "C-c C-k", "Run jihoop check on the saved file")
+    add(m, "lsp-hover", "F1", "Show information about the symbol at point")
+    add(m, "lsp-complete", "M-/", "Request completion at point")
+    add(m, "next-diagnostic", "F8", "Jump to the next diagnostic")
+    add(m, "restart-lsp", "", "Restart the configured language server")
+    add(m, "redraw", "C-l", "Redraw the terminal")
+    m
+}
+
+pub fn lookup(m: *Map, key: *u8) -> *u8 {
+    var b = m.local
+    let n = length(key)
+    var partial = false
+    while b != null {
+        if equal(b.language, m.language) {
+            if equal(b.key, key) { return b.name }
+            if txt.starts(b.key, key) && b.key[n] == ' ' { partial = true }
+        }
+        b = b.next
+    }
+    // A language-specific prefix can shadow a single global shortcut.
+    if partial { return null }
+    b = m.keys
+    while b != null {
+        if equal(b.key, key) { return b.name }
+        b = b.next
+    }
+    null
+}
+
+pub fn prefix(m: *Map, key: *u8) -> bool {
+    let n = length(key)
+    var b = m.local
+    while b != null {
+        if equal(b.language, m.language) && txt.starts(b.key, key) && b.key[n] == ' ' { return true }
+        b = b.next
+    }
+    b = m.keys
+    while b != null {
+        if txt.starts(b.key, key) && b.key[n] == ' ' { return true }
+        b = b.next
+    }
+    false
+}
+
+pub fn shortcut(m: *Map, name: *u8) -> *u8 {
+    var b = m.local
+    while b != null {
+        if equal(b.language, m.language) && equal(b.name, name) {
+            let action = lookup(m, b.key)
+            if action != null && equal(action, name) { return b.key }
+        }
+        b = b.next
+    }
+    b = m.keys
+    while b != null {
+        if equal(b.name, name) {
+            let action = lookup(m, b.key)
+            if action != null && equal(action, name) { return b.key }
+        }
+        b = b.next
+    }
+    ""
+}
+
+pub fn hook(m: *Map, event: *u8) -> *u8 {
+    var b = m.hooks
+    while b != null {
+        if equal(b.key, event) { return b.name }
+        b = b.next
+    }
+    null
+}
+
+fn valid_name(name: *u8) -> bool {
+    if name[0] == 0 || length(name) > 72 { return false }
+    var i = 0
+    while name[i] != 0 {
+        let ch = name[i] as i64
+        if !((ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57) || ch == 45) { return false }
+        i += 1
+    }
+    true
+}
+
+// Validate the complete candidate before replacing a working map.
+pub fn install(a: *Arena, value: *json.Value, generation: i64) -> *Map {
+    if json.integer(json.get(value, "api"), 0) != 1 { return null }
+    let all = json.get(value, "entries")
+    if all == null || all.kind != json.ARRAY { return null }
+    let m = defaults(a)
+    m.generation = generation
+    var item = all.first
+    var count = 0
+    while item != null {
+        let name = json.field(item, "name")
+        let key = json.field(item, "key")
+        let kind = json.field(item, "kind")
+        let help = json.field(item, "help")
+        if count >= 512 || !valid_name(name) || length(key) > 96 || length(help) > 256 { return null }
+        if equal(kind, "command") {
+            if find(m, name) != null { return null }
+            add(m, name, "", help)
+            find(m, name).external = true
+        } else if equal(kind, "local") {
+            if key[0] == 0 || !valid_name(json.field(item, "language")) { return null }
+        } else if (!equal(kind, "bind") && !equal(kind, "hook")) || key[0] == 0 { return null }
+        count += 1
+        item = item.next
+    }
+    item = all.first
+    while item != null {
+        let name = json.field(item, "name")
+        let key = json.field(item, "key")
+        let command = find(m, name)
+        if command == null { return null }
+        if equal(json.field(item, "kind"), "hook") {
+            if !command.external || (!equal(key, "after-open") && !equal(key, "after-save")) { return null }
+            m.hooks = link(a, m.hooks, key, name)
+        } else if equal(json.field(item, "kind"), "local") {
+            m.local = link(a, m.local, key, name)
+            m.local.language = json.field(item, "language")
+        } else { bind(m, key, name) }
+        item = item.next
+    }
+    m
+}
+
+fn base_key(a: *Arena, k: *ui.Key) -> *u8 {
+    let code = k.code
+    if code == ui.ENTER { return "Enter" }
+    if code == ui.BACKSPACE { return "Backspace" }
+    if code == ui.TAB { return "Tab" }
+    if code == ui.ESCAPE { return "Escape" }
+    if code == ui.DELETE { return "Delete" }
+    if code == ui.INSERT { return "Insert" }
+    if code == ui.UP { return "Up" }
+    if code == ui.DOWN { return "Down" }
+    if code == ui.LEFT { return "Left" }
+    if code == ui.RIGHT { return "Right" }
+    if code == ui.HOME { return "Home" }
+    if code == ui.END { return "End" }
+    if code == ui.PAGE_UP { return "PageUp" }
+    if code == ui.PAGE_DOWN { return "PageDown" }
+    if code >= ui.F1 && code < ui.F1 + 12 { return join(a, "F", ui.decimal(a, code - ui.F1 + 1)) }
+    if code == 32 { return "Space" }
+    if code >= 33 && code <= 126 {
+        let name = alloc(a, 2)
+        name[0] = code as u8
+        return name
+    }
+    if k.bytes > 0 { return substring(a, k.text, k.bytes) }
+    ""
+}
+
+pub fn key_name(a: *Arena, k: *ui.Key) -> *u8 {
+    var name = base_key(a, k)
+    if (k.mods & ui.SHIFT) != 0 { name = join(a, "S-", name) }
+    if (k.mods & ui.ALT) != 0 { name = join(a, "M-", name) }
+    if (k.mods & ui.CTRL) != 0 { name = join(a, "C-", name) }
+    name
+}

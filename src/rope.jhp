@@ -1,0 +1,249 @@
+// Persistent AVL rope, indexed in bytes and LF counts. Nodes and their
+// byte slices never change once published to a worker or the undo list.
+import "@std/arena.jhp" { Arena, alloc, substring, Buffer, append }
+import "@std/bytes.jhp" { copy_bytes }
+
+pub struct Node {
+    left: *Node
+    right: *Node
+    data: *u8
+    size: i64
+    breaks: i64
+    height: i64
+    // A byte is one display column and one UTF-16 unit within a line.
+    plain: bool
+}
+
+pub fn size(n: *Node) -> i64 { if n == null { 0 } else { n.size } }
+pub fn breaks(n: *Node) -> i64 { if n == null { 0 } else { n.breaks } }
+fn level(n: *Node) -> i64 { if n == null { 0 } else { n.height } }
+
+fn leaf(a: *Arena, s: *u8, len: i64) -> *Node {
+    if len == 0 { return null }
+    let n = alloc(a, size_of(Node)) as *Node
+    n.data = s
+    n.size = len
+    n.height = 1
+    n.plain = true
+    var i = 0
+    while i < len {
+        if s[i] == 10 { n.breaks += 1 }
+        if s[i] == 9 || s[i] >= 128 { n.plain = false }
+        i += 1
+    }
+    n
+}
+
+fn pair(a: *Arena, x: *Node, y: *Node) -> *Node {
+    if x == null { return y }
+    if y == null { return x }
+    let n = alloc(a, size_of(Node)) as *Node
+    n.left = x
+    n.right = y
+    n.size = x.size + y.size
+    n.breaks = x.breaks + y.breaks
+    n.plain = x.plain && y.plain
+    n.height = 1 + if x.height > y.height { x.height } else { y.height }
+    n
+}
+
+fn balance(a: *Arena, x: *Node, y: *Node) -> *Node {
+    if level(x) > level(y) + 1 {
+        let mid = x.right
+        if level(x.left) >= level(mid) { return pair(a, x.left, pair(a, mid, y)) }
+        return pair(a, pair(a, x.left, mid.left), pair(a, mid.right, y))
+    }
+    if level(y) > level(x) + 1 {
+        let mid = y.left
+        if level(y.right) >= level(mid) { return pair(a, pair(a, x, mid), y.right) }
+        return pair(a, pair(a, x, mid.left), pair(a, mid.right, y.right))
+    }
+    pair(a, x, y)
+}
+
+fn concat(a: *Arena, x: *Node, y: *Node) -> *Node {
+    if x == null { return y }
+    if y == null { return x }
+    if x.height > y.height + 1 { return balance(a, x.left, concat(a, x.right, y)) }
+    if y.height > x.height + 1 { return balance(a, concat(a, x, y.left), y.right) }
+    if x.height == 1 && y.height == 1 && x.size + y.size <= 128 {
+        let bytes = alloc(a, x.size + y.size)
+        copy_bytes(bytes, x.data, x.size)
+        copy_bytes(bytes + x.size, y.data, y.size)
+        return leaf(a, bytes, x.size + y.size)
+    }
+    pair(a, x, y)
+}
+
+// Build a balanced tree over a slice owned by the document arena.
+pub fn build(a: *Arena, s: *u8, len: i64) -> *Node {
+    if len <= 2048 { return leaf(a, s, len) }
+    let mid = len / 2
+    pair(a, build(a, s, mid), build(a, s + mid, len - mid))
+}
+
+fn prefix(a: *Arena, n: *Node, p: i64) -> *Node {
+    if p <= 0 { return null }
+    if p >= size(n) { return n }
+    if n.data != null { return leaf(a, n.data, p) }
+    if p <= n.left.size { return prefix(a, n.left, p) }
+    concat(a, n.left, prefix(a, n.right, p - n.left.size))
+}
+
+fn suffix(a: *Arena, n: *Node, p: i64) -> *Node {
+    if p <= 0 { return n }
+    if p >= size(n) { return null }
+    if n.data != null { return leaf(a, n.data + p, n.size - p) }
+    if p >= n.left.size { return suffix(a, n.right, p - n.left.size) }
+    concat(a, suffix(a, n.left, p), n.right)
+}
+
+pub fn splice(a: *Arena, n: *Node, start: i64, stop: i64, text: *u8, len: i64) -> *Node {
+    let inserted = build(a, substring(a, text, len), len)
+    concat(a, concat(a, prefix(a, n, start), inserted), suffix(a, n, stop))
+}
+
+pub fn at(n: *Node, offset: i64) -> i64 {
+    if offset < 0 || offset >= size(n) { return -1 }
+    var p = offset
+    var t = n
+    while t.data == null {
+        if p < t.left.size { t = t.left }
+        else { p -= t.left.size; t = t.right }
+    }
+    t.data[p] as i64
+}
+
+pub fn plain(n: *Node, from: i64, to: i64) -> bool {
+    if from >= to || n == null || n.plain { return true }
+    if n.data != null {
+        var i = from
+        while i < to {
+            if n.data[i] >= 128 || n.data[i] == 9 { return false }
+            i += 1
+        }
+        return true
+    }
+    let mid = n.left.size
+    if to <= mid { return plain(n.left, from, to) }
+    if from >= mid { return plain(n.right, from - mid, to - mid) }
+    plain(n.left, from, mid) && plain(n.right, 0, to - mid)
+}
+
+struct Piece { first: *u8, count: i64 }
+
+// Return a contiguous run beginning at the supplied byte, in either
+// direction. The caller holds a pin for each of the compared trees.
+fn piece(n: *Node, offset: i64, reverse: bool) -> Piece {
+    var t = n
+    var p = offset
+    while t.data == null {
+        if p < t.left.size { t = t.left }
+        else { p -= t.left.size; t = t.right }
+    }
+    var result = zeroed(Piece)
+    result.first = t.data + p
+    result.count = if reverse { p + 1 } else { t.size - p }
+    result
+}
+
+// Skip shared slices by identity. Even coalesced edits and undo only
+// need to compare bytes where both versions have distinct storage.
+pub fn common(a: *Node, b: *Node, limit: i64, reverse: bool) -> i64 {
+    if a == b { return limit }
+    let step = if reverse { -1 } else { 1 }
+    var done = 0
+    while done < limit {
+        let x = piece(a, if reverse { a.size - done - 1 } else { done }, reverse)
+        let y = piece(b, if reverse { b.size - done - 1 } else { done }, reverse)
+        var n = if x.count < y.count { x.count } else { y.count }
+        if n > limit - done { n = limit - done }
+        if x.first != y.first {
+            var i = 0
+            while i < n {
+                if x.first[i * step] != y.first[i * step] { return done + i }
+                i += 1
+            }
+        }
+        done += n
+    }
+    done
+}
+
+// Lines and offsets are zero-based. Out-of-range lines map to EOF.
+pub fn start(n: *Node, row: i64) -> i64 {
+    if row <= 0 { return 0 }
+    if row > breaks(n) { return size(n) }
+    var t = n
+    var i = row
+    var p = 0
+    while t.data == null {
+        if i <= t.left.breaks { t = t.left }
+        else {
+            i -= t.left.breaks
+            p += t.left.size
+            t = t.right
+        }
+    }
+    var j = 0
+    while i > 0 {
+        if t.data[j] == 10 { i -= 1 }
+        j += 1
+    }
+    p + j
+}
+
+pub fn line(n: *Node, offset: i64) -> i64 {
+    if offset <= 0 { return 0 }
+    if offset >= size(n) { return breaks(n) }
+    var t = n
+    var p = offset
+    var row = 0
+    while t.data == null {
+        if p < t.left.size { t = t.left }
+        else {
+            row += t.left.breaks
+            p -= t.left.size
+            t = t.right
+        }
+    }
+    var i = 0
+    while i < p {
+        if t.data[i] == 10 { row += 1 }
+        i += 1
+    }
+    row
+}
+
+pub fn end(n: *Node, row: i64) -> i64 {
+    if row >= breaks(n) { return size(n) }
+    let p = start(n, row + 1) - 1
+    if at(n, p - 1) == 13 { return p - 1 }
+    p
+}
+
+fn copy(t: *Node, p: i64, len: i64, dest: *u8) {
+    if len <= 0 { return }
+    if t.data != null { copy_bytes(dest, t.data + p, len); return }
+    let left = t.left.size - p
+    if left <= 0 { copy(t.right, -left, len, dest) }
+    else if left >= len { copy(t.left, p, len, dest) }
+    else {
+        copy(t.left, p, left, dest)
+        copy(t.right, 0, len - left, dest + left)
+    }
+}
+
+pub fn slice(a: *Arena, n: *Node, from: i64, to: i64) -> *u8 {
+    if from < 0 || to < from || to > size(n) { return "" }
+    let s = alloc(a, to - from + 1)
+    copy(n, from, to - from, s)
+    s
+}
+
+pub fn append_all(n: *Node, b: *Buffer) {
+    if n == null { return }
+    if n.data != null { append(b, n.data, n.size); return }
+    append_all(n.left, b)
+    append_all(n.right, b)
+}

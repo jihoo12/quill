@@ -1,0 +1,257 @@
+struct Choice {
+    label: *u8
+    help: *u8
+    shortcut: *u8
+    target: *doc.Doc
+    item: *json.Value
+    point: i64
+    next: *Choice
+}
+
+struct Choices { first: *Choice, last: *Choice, count: i64 }
+
+fn prompt(e: *Editor, mode: i64) {
+    e.intent += 1
+    e.mode = mode
+    e.query.len = 0
+    e.query.data[0] = 0
+    e.origin = e.current.point
+    e.found = -1
+    e.selected = 0
+    e.accept_when_indexed = false
+    e.redraw = true
+    if mode == SEARCH { e.current.mark = -1 }
+}
+
+fn label(e: *Editor) -> *u8 {
+    let mode = e.mode
+    if mode == ASK || mode == PICK { return e.popup.text }
+    if mode == OPEN { return "Find file" }
+    if mode == SAVE_AS { return "Save as" }
+    if mode == SWITCH { return "Buffers" }
+    if mode == SEARCH { return "Search" }
+    if mode == LINE { return "Go to line" }
+    if mode == SYMBOL { return "Outline" }
+    if mode == COMPLETE { return "Complete" }
+    "M-x"
+}
+
+fn menu(mode: i64) -> bool {
+    mode == COMMAND || mode == SYMBOL || mode == SWITCH || mode == COMPLETE || mode == PICK
+}
+
+fn option(a: *Arena, choices: *Choices, name: *u8, detail: *u8) -> *Choice {
+    let item = alloc(a, size_of(Choice)) as *Choice
+    item.label = name
+    item.help = detail
+    item.shortcut = ""
+    if choices.last == null { choices.first = item }
+    else { choices.last.next = item }
+    choices.last = item
+    choices.count += 1
+    item
+}
+
+fn choices(e: *Editor) -> *Choices {
+    let a = e.tmp
+    let q = e.query.data
+    let list = alloc(a, size_of(Choices)) as *Choices
+    if e.mode == COMMAND {
+        var c = e.map.first
+        while c != null {
+            if txt.matches(c.name, q) {
+                let item = option(a, list, c.name, c.help)
+                item.shortcut = cmd.shortcut(e.map, c.name)
+            }
+            c = c.next
+        }
+    } else if e.mode == SWITCH {
+        var d = e.first
+        while d != null {
+            if txt.matches(d.name, q) || txt.matches(d.path, q) {
+                let item = option(a, list, d.name, d.path)
+                item.target = d
+                if d == e.current { item.shortcut = "current" }
+                else if doc.dirty(d) { item.shortcut = "modified" }
+            }
+            d = d.next
+        }
+    } else if e.mode == SYMBOL && e.outline != null {
+        var symbol = e.outline.symbols
+        while symbol != null {
+            if txt.matches(symbol.name, q) {
+                let item = option(a, list, symbol.name, "")
+                item.point = symbol.point
+                item.shortcut = ui.decimal(a, symbol.line + 1)
+            }
+            symbol = symbol.next
+        }
+    } else if (e.mode == COMPLETE || e.mode == PICK) && e.popup != null {
+        var entry = e.popup.value.first
+        var count = 0
+        while entry != null && count < 1024 {
+            let name = json.field(entry, "label")
+            if name[0] != 0 && txt.matches(name, q) {
+                let item = option(a, list, name, json.field(entry, "detail"))
+                item.item = entry
+            }
+            entry = entry.next
+            count += 1
+        }
+    }
+    e.selected = txt.clamp(e.selected, 0, list.count - 1)
+    list
+}
+
+fn coordinate(e: *Editor, value: *json.Value) -> i64 {
+    let row = json.integer(json.get(value, "line"), -1)
+    let col = json.integer(json.get(value, "character"), -1)
+    if row < 0 || row > rope.breaks(e.current.root) || col < 0 { return -1 }
+    rpc.offset(e.tmp, e.current.root, row, col)
+}
+
+fn complete(e: *Editor, item: *json.Value) {
+    let d = e.current
+    if json.integer(json.get(item, "insertTextFormat"), 1) == 2 ||
+        json.get(item, "additionalTextEdits") != null {
+        notify(e, "Completion requires snippets or additional edits")
+        return
+    }
+    var start = d.point
+    var end = d.point
+    var text = json.field(item, "insertText")
+    let edit = json.get(item, "textEdit")
+    if edit != null {
+        var range = json.get(edit, "range")
+        if range == null { range = json.get(edit, "replace") }
+        start = coordinate(e, json.get(range, "start"))
+        end = coordinate(e, json.get(range, "end"))
+        text = json.field(edit, "newText")
+    } else {
+        if text[0] == 0 { text = json.field(item, "label") }
+        while start > 0 && txt.word(rope.at(d.root, start - 1)) { start -= 1 }
+    }
+    if start < 0 || start > d.point || end < d.point || text[0] == 0 ||
+        !doc.edit(d, start, end, text, length(text), false) {
+        notify(e, "Rejected invalid completion")
+        return
+    }
+    changed(e)
+}
+
+fn accept(e: *Editor) {
+    let mode = e.mode
+    if mode == SYMBOL && e.outline == null {
+        e.accept_when_indexed = true
+        return
+    }
+    let d = e.current
+    let q = e.query.data
+    if menu(mode) {
+        var item = choices(e).first
+        var i = 0
+        while item != null && i < e.selected { item = item.next; i += 1 }
+        if item == null { return }
+        e.mode = 0
+        if mode == SWITCH { activate(e, item.target) }
+        else if mode == SYMBOL { doc.set_point(d, item.point) }
+        else if mode == COMMAND { execute(e, item.label) }
+        else if mode == PICK {
+            let id = json.integer(json.get(item.item, "id"), -1)
+            request_extension(e, e.popup.name, item.label, id)
+            drop(&e.popup)
+        }
+        else if mode == COMPLETE {
+            complete(e, item.item)
+            drop(&e.popup)
+        }
+        return
+    }
+    e.mode = 0
+    if mode == ASK {
+        request_extension(e, e.popup.name, q, -1)
+        drop(&e.popup)
+        return
+    }
+    if e.query.len == 0 { return }
+    if mode == LINE {
+        var line = 0
+        var i = 0
+        while q[i] != 0 {
+            if q[i] < 48 || q[i] > 57 || line > 99999999 { notify(e, "Expected a line number"); return }
+            line = line * 10 + q[i] as i64 - 48
+            i += 1
+        }
+        doc.set_point(d, rope.start(d.root, txt.clamp(line - 1, 0, rope.breaks(d.root))))
+    } else if mode == OPEN || mode == SAVE_AS {
+        var path = txt.resolve(e.tmp, q, e.config.cwd)
+        let home = txt.env(e.config.env, "HOME=")
+        if txt.starts(q, "~/") && home[0] != 0 { path = join(e.tmp, home, q + 1) }
+        if mode == SAVE_AS { save(e, path) }
+        else { open_file(e, path) }
+    }
+}
+
+fn search(e: *Editor, repeat: bool) {
+    let d = e.current
+    let n = rope.size(d.root)
+    let pattern = e.query.data
+    let m = e.query.len
+    var start = e.origin
+    if repeat && e.found >= 0 { start = e.found + 1 }
+    e.found = -1
+    if m == 0 { doc.set_point(d, e.origin); return }
+    // Linear-time prefix matching keeps repeated input predictable.
+    let table = alloc(e.tmp, m * 8) as *i64
+    var j = 0
+    var i = 1
+    while i < m {
+        while j > 0 && pattern[j] != pattern[i] { j = table[j - 1] }
+        if pattern[j] == pattern[i] { j += 1 }
+        table[i] = j
+        i += 1
+    }
+    let data = rope.slice(e.tmp, d.root, 0, n)
+    i = start
+    while true {
+        let limit = if i == start { n } else { txt.min(n, start + m - 1) }
+        j = 0
+        while i < limit {
+            while j > 0 && pattern[j] != data[i] { j = table[j - 1] }
+            if pattern[j] == data[i] { j += 1 }
+            if j == m {
+                e.found = i + 1 - m
+                doc.set_point(d, e.found)
+                return
+            }
+            i += 1
+        }
+        if limit != n || start == 0 { break }
+        i = 0
+        if start + m - 1 >= n { start = 0 }
+    }
+}
+
+fn query_key(e: *Editor, key: *ui.Key) {
+    e.accept_when_indexed = false
+    let q = e.query
+    if key.code == ui.ENTER { accept(e); return }
+    if e.mode == SEARCH && key.mods == ui.CTRL && key.code == 115 { search(e, true); return }
+    if menu(e.mode) {
+        let down = key.code == ui.DOWN || key.code == ui.TAB || (key.mods == ui.CTRL && key.code == 110)
+        let up = key.code == ui.UP || (key.mods == ui.CTRL && key.code == 112)
+        if up || down {
+            let count = choices(e).count
+            if count > 0 { e.selected = (e.selected + count + if up { -1 } else { 1 }) % count }
+            return
+        }
+    }
+    if key.code == ui.BACKSPACE && q.len > 0 { q.len = ui.previous(q.data, q.len) }
+    else if key.mods == ui.CTRL && key.code == 117 { q.len = 0 }
+    else if key.bytes > 0 && key.mods == 0 && q.len + key.bytes <= 4096 {
+        append(q, key.text, key.bytes)
+    } else { return }
+    q.data[q.len] = 0
+    e.selected = 0
+    if e.mode == SEARCH { search(e, false) }
+}

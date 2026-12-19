@@ -1,0 +1,43 @@
+#!/bin/sh
+set -eu
+
+root=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+here=$PWD
+cd "$root"
+if [ -z "${JIHOOP:-}" ]; then
+    if [ -x "$root/../jihoop/out/jihoop" ]; then
+        JIHOOP="$root/../jihoop/out/jihoop"
+    else
+        JIHOOP=jihoop
+    fi
+fi
+export JIHOOP
+
+case ${1:-build} in
+    build|run|test) ;;
+    *) echo 'usage: ./dev [build | run [options] [files ...] | test]' >&2; exit 2 ;;
+esac
+mkdir -p out
+"$JIHOOP" fetch
+if [ "${1:-build}" = test ]; then
+    for opt in -O0 -O3; do
+        echo "Testing Quill $opt"
+        for suite in rope protocol services lsp; do
+            "$JIHOOP" build --offline "$opt" "tests/$suite.jhp" -o "out/$suite"
+            if [ "$suite" = services ]; then
+                "out/$suite" "$JIHOOP"
+            else
+                "out/$suite"
+            fi
+        done
+        "$JIHOOP" build --offline "$opt"
+        python3 -B tests/integration.py out/quill
+    done
+else
+    "$JIHOOP" build --offline -O3
+    if [ "${1:-build}" = run ]; then
+        shift
+        cd "$here"
+        exec "$root/out/quill" "$@"
+    fi
+fi

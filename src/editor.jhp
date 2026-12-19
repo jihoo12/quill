@@ -1,0 +1,210 @@
+const COMMAND: i64 = 1
+const OPEN: i64 = 2
+const SAVE_AS: i64 = 3
+const SWITCH: i64 = 4
+const SEARCH: i64 = 5
+const LINE: i64 = 6
+const SYMBOL: i64 = 7
+const COMPLETE: i64 = 8
+const ASK: i64 = 9
+const PICK: i64 = 10
+
+struct Editor {
+    mem: *Arena
+    tmp: *Arena
+    term: ui.Session
+    display: ui.Screen
+    config: ch.Config
+    language: ch.Service
+    index: ch.Service
+    extension: ch.Service
+    retired: *hist.Store
+    first: *doc.Doc
+    current: *doc.Doc
+    split: *doc.Doc
+    lower: bool
+    map: *cmd.Map
+    installed: *ch.Message
+    outline: *ch.Message
+    report: *ch.Message
+    popup: *ch.Message
+    status: *u8
+    sync_at: i64
+    index_rev: i64
+    lsp_rev: i64
+    notice_mem: *Arena
+    notice: *u8
+    until: i64
+    keys: *Arena
+    prefix: *u8
+    describing: bool
+    // Cancel delayed actions even when point and revision have not moved.
+    intent: i64
+    clip: *Buffer
+    paste: *Buffer
+    paste_overflow: bool
+    query: *Buffer
+    mode: i64
+    selected: i64
+    accept_when_indexed: bool
+    origin: i64
+    found: i64
+    danger: i64
+    more: bool
+    redraw: bool
+    quit: bool
+    lost: bool
+}
+
+fn init_editor(e: *Editor) {
+    e.map = cmd.defaults(e.mem)
+    e.notice_mem = arena()
+    e.keys = arena()
+    e.prefix = ""
+    e.clip = buffer(e.mem)
+    e.paste = buffer(e.mem)
+    e.query = buffer(e.mem)
+    reserve(e.query, 4097)
+    e.status = if e.config.server == null { "" } else { "LSP starting" }
+}
+
+fn notify(e: *Editor, text: *u8) {
+    reset_arena(e.notice_mem)
+    e.notice = substring(e.notice_mem, text, txt.min(length(text), 1024))
+    e.until = ui.millis() + 4000
+    e.redraw = true
+}
+
+fn drop(slot: **ch.Message) {
+    if *slot != null { release((*slot).mem); *slot = null }
+}
+
+fn find_path(e: *Editor, path: *u8) -> *doc.Doc {
+    var d = e.first
+    while d != null {
+        if equal(path, d.path) { return d }
+        d = d.next
+    }
+    null
+}
+
+fn append_doc(e: *Editor, d: *doc.Doc) {
+    var link = &e.first
+    while *link != null { link = &(*link).next }
+    *link = d
+}
+
+fn unsaved(e: *Editor) -> bool {
+    var d = e.first
+    while d != null {
+        if doc.dirty(d) { return true }
+        d = d.next
+    }
+    false
+}
+
+fn request_extension(e: *Editor, name: *u8, answer: *u8, choice: i64) {
+    let m = ch.snapshot(ch.INVOKE, e.current)
+    m.intent = e.intent
+    m.generation = e.map.generation
+    m.name = substring(m.mem, name, length(name))
+    if answer != null {
+        m.text = substring(m.mem, answer, length(answer))
+        m.choice = choice
+    }
+    if !ch.submit(&e.extension, m) { notify(e, "Extension queue is busy") }
+}
+
+fn invoke_extension(e: *Editor, name: *u8) { request_extension(e, name, null, -1) }
+
+fn hook(e: *Editor, event: *u8) {
+    let name = cmd.hook(e.map, event)
+    if name != null { invoke_extension(e, name) }
+}
+
+fn sync(e: *Editor, kind: i64) {
+    let d = e.current
+    e.sync_at = 0
+    if d.rev != e.index_rev {
+        if ch.submit(&e.index, ch.snapshot(ch.SYNC, d)) { e.index_rev = d.rev }
+        else { e.sync_at = ui.millis() + 50 }
+    }
+    if e.config.server != null && (d.rev != e.lsp_rev || kind == ch.SAVE) {
+        if ch.submit(&e.language, ch.snapshot(kind, d)) { e.lsp_rev = d.rev }
+        else { e.sync_at = ui.millis() + 50 }
+    }
+}
+
+fn changed(e: *Editor) {
+    doc.compact(e.current, &e.retired, e.tmp)
+    drop(&e.report)
+    drop(&e.outline)
+    drop(&e.popup)
+    if e.mode == COMPLETE { e.mode = 0 }
+    e.sync_at = ui.millis() + 75
+    e.redraw = true
+}
+
+fn activate(e: *Editor, d: *doc.Doc) {
+    if d == e.split {
+        e.split = e.current
+        e.lower = !e.lower
+    }
+    e.current = d
+    e.intent += 1
+    e.map.language = d.language
+    d.typing = false
+    e.index_rev = 0
+    e.lsp_rev = 0
+    changed(e)
+    sync(e, ch.SYNC)
+    hook(e, "after-open")
+}
+
+fn save(e: *Editor, path: *u8) {
+    let d = e.current
+    if path[0] == 0 { prompt(e, SAVE_AS); return }
+    let other = find_path(e, path)
+    if other != null && other != d { notify(e, "Already open in another buffer"); return }
+    let prior = d.rev
+    let err = files.save(d, path)
+    if err != null { notify(e, err); return }
+    if d.rev != prior {
+        e.map.language = d.language
+        changed(e)
+    }
+    sync(e, ch.SAVE)
+    hook(e, "after-save")
+    notify(e, join(e.tmp, "Saved  ", d.name))
+}
+
+fn open_file(e: *Editor, path: *u8) {
+    var d = find_path(e, path)
+    if d == null {
+        let err = files.load(e.mem, path, &d)
+        if err != null { notify(e, err); return }
+        append_doc(e, d)
+    }
+    activate(e, d)
+}
+
+fn choose_next(e: *Editor, prev: bool) -> *doc.Doc {
+    if !prev {
+        if e.current.next != null { return e.current.next }
+        return e.first
+    }
+    var d = e.first
+    while d.next != null && d.next != e.current { d = d.next }
+    d
+}
+
+fn close_buffer(e: *Editor) {
+    let d = e.current
+    var link = &e.first
+    while *link != d { link = &(*link).next }
+    *link = d.next
+    if e.first == null { append_doc(e, doc.create(e.mem, "", "", 0)) }
+    hist.retire(&e.retired, d.store)
+    if e.split == e.first || e.split == d { e.split = null; e.lower = false }
+    activate(e, e.first)
+}

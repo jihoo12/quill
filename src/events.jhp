@@ -1,0 +1,183 @@
+fn receive(e: *Editor, m: *ch.Message) -> bool {
+    let d = e.current
+    let current = m.target == d && m.rev == d.rev
+    if m.kind == ch.REGISTER {
+        if e.mode == ASK || e.mode == PICK { cancel(e) }
+        drop(&e.installed)
+        e.installed = m
+        e.map = m.commands
+        e.map.language = d.language
+        e.prefix = ""
+        notify(e, "Extensions loaded")
+        hook(e, "after-open")
+        return true
+    }
+    if m.kind == ch.EFFECT { effect(e, m); return e.popup == m }
+    else if m.kind == ch.STATUS { e.status = m.text }
+    else if m.kind == ch.NOTICE { notify(e, m.text) }
+    else if current && (m.kind == ch.DIAGNOSTICS || m.kind == ch.CHECKED) {
+        drop(&e.report)
+        e.report = m
+        if m.kind == ch.CHECKED { notify(e, m.text) }
+        return true
+    } else if current && m.kind == ch.OUTLINE {
+        drop(&e.outline)
+        e.outline = m
+        if e.mode == SYMBOL && e.accept_when_indexed { accept(e) }
+        return true
+    } else if current && m.point == d.point && m.intent == e.intent && e.mode == 0 {
+        if m.kind == ch.INFO {
+            drop(&e.popup)
+            e.popup = m
+            e.until = 0
+            return true
+        }
+        if m.kind == ch.SUGGEST {
+            if m.value == null || m.value.kind != json.ARRAY || m.value.first == null {
+                notify(e, "No completions")
+                return false
+            }
+            drop(&e.popup)
+            e.popup = m
+            prompt(e, COMPLETE)
+            return true
+        }
+    }
+    false
+}
+
+fn drain(e: *Editor, s: *ch.Service) {
+    var count = 0
+    while count < 16 {
+        let m = ch.receive(&s.results)
+        if m == null { break }
+        e.redraw = true
+        if !receive(e, m) { release(m.mem) }
+        count += 1
+    }
+    // An eventfd read can consume more notifications than this batch.
+    if count == 16 { e.more = true }
+}
+
+fn collect(e: *Editor) {
+    e.more = false
+    drain(e, &e.extension)
+    drain(e, &e.index)
+    drain(e, &e.language)
+}
+
+fn paste(e: *Editor) {
+    if e.paste_overflow || !txt.valid(e.paste.data, e.paste.len) {
+        notify(e, "Paste rejected. Expected UTF-8 text up to 16 MiB")
+        return
+    }
+    let data = e.paste.data
+    let n = e.paste.len
+    if e.mode != 0 {
+        if n + e.query.len > 4096 { return }
+        var i = 0
+        while i < n {
+            if data[i] < 32 { return }
+            i += 1
+        }
+        append(e.query, data, n)
+        e.query.data[e.query.len] = 0
+        e.selected = 0
+        if e.mode == SEARCH { search(e, false) }
+        return
+    }
+    if n == 0 { return }
+    let b = buffer(e.tmp)
+    var i = 0
+    var start = 0
+    while i < n {
+        if data[i] == 13 || data[i] == 10 {
+            append(b, data + start, i - start)
+            txt.add(b, e.current.eol)
+            if data[i] == 13 && i + 1 < n && data[i + 1] == 10 { i += 1 }
+            start = i + 1
+        }
+        i += 1
+    }
+    append(b, data + start, n - start)
+    insert(e, b.data, b.len, false)
+}
+
+fn cancel(e: *Editor) {
+    e.intent += 1
+    e.describing = false
+    if e.mode == SEARCH { doc.set_point(e.current, e.origin) }
+    e.current.mark = -1
+    e.mode = 0
+    e.danger = 0
+    e.prefix = ""
+    e.until = 0
+    e.current.typing = false
+    drop(&e.popup)
+}
+
+fn handle(e: *Editor, k: *ui.Key) {
+    e.redraw = true
+    if k.code == ui.CLOSE {
+        e.lost = unsaved(e)
+        e.quit = true
+        return
+    }
+    if k.code == ui.RESIZE { ui.invalidate(&e.display); return }
+    if k.code == ui.PASTE_BEGIN {
+        e.describing = false
+        e.danger = 0
+        e.prefix = ""
+        e.paste.len = 0
+        e.paste_overflow = false
+        return
+    }
+    if k.code == ui.PASTE {
+        if e.paste.len + k.bytes > doc.MAX_SIZE { e.paste_overflow = true }
+        else if !e.paste_overflow { append(e.paste, k.text, k.bytes) }
+        return
+    }
+    if k.code == ui.PASTE_END { paste(e); return }
+    if k.code == ui.ESCAPE || (k.mods == ui.CTRL && k.code == 103) { cancel(e); return }
+    if e.mode != 0 { query_key(e, k); return }
+    drop(&e.popup)
+    e.until = 0
+    let key = cmd.key_name(e.tmp, k)
+    var name = key
+    let chord = e.prefix[0] != 0
+    if chord { name = join(e.tmp, e.prefix, join(e.tmp, " ", key)) }
+    e.prefix = ""
+    let action = cmd.lookup(e.map, name)
+    if e.describing && (action != null || !cmd.prefix(e.map, name)) {
+        e.describing = false
+        if action == null { notify(e, join(e.tmp, "Unbound key  ", name)) }
+        else {
+            let detail = join(e.tmp, action, join(e.tmp, "   ", cmd.find(e.map, action).help))
+            notify(e, join(e.tmp, name, join(e.tmp, "   ", detail)))
+        }
+        return
+    }
+    if action != null { execute(e, action); return }
+    if cmd.prefix(e.map, name) {
+        reset_arena(e.keys)
+        e.prefix = substring(e.keys, name, length(name))
+        return
+    }
+    e.danger = 0
+    if !chord && k.mods == 0 && k.bytes > 0 {
+        insert(e, k.text, k.bytes, k.code != 32)
+        return
+    }
+    if !chord && (k.mods & ui.SHIFT) != 0 {
+        k.mods -= ui.SHIFT
+        let move = cmd.lookup(e.map, cmd.key_name(e.tmp, k))
+        if move != null {
+            let old = e.current.point
+            if navigate(e, move) {
+                if e.current.mark < 0 { e.current.mark = old }
+                return
+            }
+        }
+    }
+    notify(e, join(e.tmp, "Unbound key  ", name))
+}

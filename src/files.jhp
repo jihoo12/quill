@@ -1,0 +1,137 @@
+import "@std/arena.jhp" { Arena, arena, release, alloc, buffer, join, append }
+import "@std/bytes.jhp" { equal, length }
+import "@std/io.jhp" { write_all }
+import "@libjihoop/linux.jhp" as linux
+import "@libjihoop/numbers.jhp" { LINUX_NR_OPENAT }
+import "@tui/tui.jhp" { decimal }
+import "os.jhp" as os
+import "text.jhp" as text
+import "document.jhp" as doc
+import "rope.jhp" as rope
+
+pub fn cwd(a: *Arena) -> *u8 {
+    let path = alloc(a, 4096)
+    if syscall(os.CWD, path, 4096) < 0 { return null }
+    path
+}
+
+// AT_SYMLINK_NOFOLLOW avoids replacing a link with a regular file.
+fn stat(a: *Arena, path: *u8, stamp: *doc.Stamp) -> *u8 {
+    *stamp = zeroed(doc.Stamp)
+    let fields = alloc(a, 160) as *i64
+    let result = linux.os_stat(path, fields, 0x100)
+    if result == -2 { return null }
+    if result < 0 { return "Cannot inspect file" }
+    let kind = fields[3] & 0xf000
+    if kind == 0xa000 { return "Open the link target directly" }
+    if kind != 0x8000 { return "Expected a regular file" }
+    stamp.exists = true
+    stamp.dev = fields[0]
+    stamp.inode = fields[1]
+    stamp.mode = fields[3] & 0o777
+    stamp.links = (fields[2] >> os.LINK_SHIFT) & 0xffffffff
+    stamp.size = fields[6]
+    stamp.modified = fields[11]
+    stamp.nanos = fields[12]
+    stamp.changed = fields[13]
+    stamp.change_ns = fields[14]
+    null
+}
+
+fn same(x: doc.Stamp, y: doc.Stamp) -> bool {
+    x.exists == y.exists && x.dev == y.dev && x.inode == y.inode && x.size == y.size &&
+        x.modified == y.modified && x.nanos == y.nanos && x.changed == y.changed &&
+        x.change_ns == y.change_ns
+}
+
+// On success ownership of the whole arena passes to the document.
+fn read(owner: *Arena, a: *Arena, path: *u8, out: **doc.Doc) -> *u8 {
+    var seen = zeroed(doc.Stamp)
+    if path[0] != 0 {
+        let error = stat(a, path, &seen)
+        if error != null { return error }
+    }
+    if seen.size < 0 || seen.size > doc.MAX_SIZE { return "File exceeds 16 MiB" }
+    let data = alloc(a, seen.size + 1)
+    if seen.exists {
+        // O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC
+        let fd = syscall(LINUX_NR_OPENAT, -100, path, 0xa0800)
+        if fd < 0 { return "Cannot open file" }
+        var n = 0
+        while n < seen.size {
+            let got = linux.os_read(fd, data + n, seen.size - n)
+            if got == -4 { continue }
+            if got <= 0 { break }
+            n += got
+        }
+        linux.os_close(fd)
+        var now = zeroed(doc.Stamp)
+        if n != seen.size || stat(a, path, &now) != null || !same(seen, now) {
+            return "File changed while opening"
+        }
+        if !text.valid(data, n) { return "Expected UTF-8 text without NUL bytes" }
+    }
+    let d = doc.from_bytes(owner, a, path, data, seen.size)
+    d.stamp = seen
+    *out = d
+    null
+}
+
+pub fn load(owner: *Arena, path: *u8, out: **doc.Doc) -> *u8 {
+    let a = arena()
+    let error = read(owner, a, path, out)
+    if error != null { release(a) }
+    error
+}
+
+fn write(a: *Arena, d: *doc.Doc, path: *u8) -> *u8 {
+    if path[0] == 0 { return "A name is required" }
+    var prior = zeroed(doc.Stamp)
+    let problem = stat(a, path, &prior)
+    if problem != null { return problem }
+    let original = equal(d.path, path)
+    if original && !same(d.stamp, prior) { return "File changed on disk. Use save-as" }
+    if !original && prior.exists { return "File already exists" }
+    if prior.links > 1 { return "Multiple hard links. Use save-as" }
+    if prior.exists && (prior.mode & 0o222) == 0 { return "Read-only file. Use save-as" }
+
+    // Write beside the destination, then re-check its identity. Never
+    // truncate the destination and never reuse a stale temporary file.
+    let prefix = join(a, text.dir(a, path), "/.quill-")
+    let tmp = join(a, prefix, decimal(a, linux.os_id()))
+    let fd = linux.os_create_private(tmp)
+    if fd < 0 { return "Cannot create temporary file" }
+    let b = buffer(a)
+    rope.append_all(d.root, b)
+    var ok = write_all(fd, b.data, b.len)
+    if ok && prior.exists { ok = syscall(os.CHMOD, fd, prior.mode) == 0 }
+    if ok { ok = syscall(os.FSYNC, fd) == 0 }
+    if linux.os_close(fd) < 0 { ok = false }
+    if !ok {
+        linux.os_unlink(tmp)
+        return "Write failed. Original file preserved"
+    }
+    var now = zeroed(doc.Stamp)
+    if stat(a, path, &now) != null || !same(prior, now) {
+        linux.os_unlink(tmp)
+        return "File changed during save"
+    }
+    // RENAME_NOREPLACE protects a name that did not exist at open time.
+    let flags = if prior.exists { 0 } else { 1 }
+    if syscall(os.RENAME, -100, tmp, -100, path, flags) < 0 {
+        linux.os_unlink(tmp)
+        return "Could not install the saved file"
+    }
+    if !original { doc.identify(d, path); d.rev += 1 }
+    if stat(a, path, &d.stamp) != null || !d.stamp.exists { return "Saved file is no longer accessible" }
+    d.saved = d.root
+    d.typing = false
+    null
+}
+
+pub fn save(d: *doc.Doc, path: *u8) -> *u8 {
+    let a = arena()
+    let problem = write(a, d, path)
+    release(a)
+    problem
+}

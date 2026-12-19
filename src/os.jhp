@@ -1,0 +1,13 @@
+// Linux x86-64 system calls used by the editor's file and child I/O.
+pub const PIPE: i64 = 293
+pub const FCNTL: i64 = 72
+pub const SETPGID: i64 = 109
+pub const KILL: i64 = 62
+pub const EXEC: i64 = 59
+pub const WAKE: i64 = 290
+pub const FSYNC: i64 = 74
+pub const CHMOD: i64 = 91
+pub const CWD: i64 = 79
+pub const RENAME: i64 = 316
+pub const ACCESS: i64 = 269
+pub const LINK_SHIFT: i64 = 0

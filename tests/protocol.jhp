@@ -1,0 +1,60 @@
+import "@std/arena.jhp" { arena, release, reset_arena, buffer, append, push }
+import "@std/bytes.jhp" { length, equal }
+import "../src/json.jhp" as j
+import "../src/rope.jhp" as rope
+import "../src/protocol.jhp" as rpc
+import "../src/process.jhp" as proc
+import "../src/channel.jhp" as ch
+
+fn main() -> i64 {
+    let a = arena()
+    let src = `{"test":"\ud83d\udc07\uD55c\n","array":[false,-23,12.3e-2,null,true,{}]}`
+    let v = j.parse(a, src, length(src))
+    if !equal(j.field(v, "test"), "🐇한\n") || j.get(v, "array").first.next.num != -23 { return 1 }
+    if j.parse(a, "[1,]", 4) != null || j.parse(a, `"\udd00"`, 8) != null { return 2 }
+    var p = zeroed(proc.Child)
+    var c = zeroed(ch.Config)
+    c.cwd = "/tmp/some folder"
+    p.tx = buffer(a)
+    let path = rpc.uri(a, "/tmp/한 ?#")
+    if !equal(path, "file:///tmp/%ED%95%9C%20%3F%23") { return 3 }
+    let root = rope.build(a, "a한🐇\n", 9)
+    if rpc.offset(a, root, 0, 4) != 8 || rpc.offset(a, root, 0, 2) != 4 { return 4 }
+    rpc.initialize(&p, a, &c)
+    rpc.simple(&p, a, "initialized", -1, "{}")
+    rpc.open(&p, a, path, "jihoop", 1, root)
+    rpc.change(&p, a, path, 2, root, root, true)
+    rpc.change(&p, a, path, 3, root, root, false)
+    rpc.save(&p, a, path, root, true)
+    var job = zeroed(ch.Message)
+    job.root = root
+    job.point = 8
+    job.kind = ch.HOVER
+    rpc.query(&p, a, path, &job, 42)
+    rpc.close(&p, a, path)
+    p.rx = buffer(a)
+    var i = 0
+    var count = 0
+    var body = 0
+    while i < p.tx.len {
+        push(p.rx, p.tx.data[i] as i64)
+        let used = rpc.frame(p.rx, &body)
+        if used < 0 { return 5 }
+        if used > 0 {
+            let root_value = j.parse(a, p.rx.data + body, used - body)
+            if root_value == null { return 10 + count }
+            if count == 6 {
+                let pos = j.get(j.get(root_value, "params"), "position")
+                if j.integer(j.get(pos, "character"), -1) != 4 { return 21 }
+            }
+            proc.consume(&p, used)
+            count += 1
+        }
+        i += 1
+    }
+    if count != 8 { return 22 }
+    j.raw(p.rx, "Content-Length: 2\r\nContent-Length: 2\r\n\r\n{}")
+    if rpc.frame(p.rx, &body) != -1 { return 23 }
+    release(a)
+    0
+}

@@ -1,0 +1,112 @@
+// A document's live tree and its undo roots share a storage arena.
+// Borrowers get a single-use pin. Only the UI allocates or reuses pins,
+// compacts histories or releases whole arenas.
+import "@std/arena.jhp" { Arena, arena, alloc, release, substring }
+import "@std/atomic.jhp" { load_acquire, store_release }
+import "rope.jhp" { Node }
+
+pub struct Pin { busy: i64, next: *Pin }
+pub struct Store { mem: *Arena, pins: *Pin, next: *Store, edits: i64, added: i64 }
+pub struct Step { root: *Node, point: i64, previous: *Step }
+
+pub fn create(a: *Arena) -> *Store {
+    let s = alloc(a, size_of(Store)) as *Store
+    s.mem = a
+    s
+}
+
+pub fn pin(s: *Store) -> *Pin {
+    var p = s.pins
+    while p != null && load_acquire(&p.busy) != 0 { p = p.next }
+    if p == null {
+        p = alloc(s.mem, size_of(Pin)) as *Pin
+        p.next = s.pins
+        s.pins = p
+    }
+    store_release(&p.busy, 1)
+    p
+}
+
+pub fn unpin(p: *Pin) {
+    if p != null { store_release(&p.busy, 0) }
+}
+
+pub fn retire(list: **Store, s: *Store) {
+    s.next = *list
+    *list = s
+}
+
+pub fn reclaim(list: **Store) {
+    var link = list
+    while *link != null {
+        let s = *link
+        var p = s.pins
+        while p != null && load_acquire(&p.busy) == 0 { p = p.next }
+        if p == null {
+            *link = s.next
+            release(s.mem)
+        } else { link = &s.next }
+    }
+}
+
+// Copy each reachable node at most once, preserving physical identity
+// across undo roots, redo roots and the saved version. Never annotate
+// old nodes since another thread may still be traversing them.
+struct Copied { old: *Node, fresh: *Node, next: *Copied }
+pub struct Copy {
+    tmp: *Arena
+    dest: *Store
+    slots: **Copied
+    bytes: i64
+}
+
+pub fn begin(tmp: *Arena) -> *Copy {
+    let c = alloc(tmp, size_of(Copy)) as *Copy
+    c.tmp = tmp
+    c.dest = create(arena())
+    c.slots = alloc(tmp, 32768 * size_of(*Copied)) as **Copied
+    c
+}
+
+pub fn root(c: *Copy, old: *Node) -> *Node {
+    if old == null { return null }
+    let key = ((old as i64) >> 3) & 32767
+    var hit = c.slots[key]
+    while hit != null {
+        if hit.old == old { return hit.fresh }
+        hit = hit.next
+    }
+    let a = c.dest.mem
+    let n = alloc(a, size_of(Node)) as *Node
+    *n = *old
+    if old.data != null {
+        n.data = substring(a, old.data, old.size)
+        c.bytes += old.size
+    } else {
+        n.left = root(c, old.left)
+        n.right = root(c, old.right)
+    }
+    let entry = alloc(c.tmp, size_of(Copied)) as *Copied
+    entry.old = old
+    entry.fresh = n
+    entry.next = c.slots[key]
+    c.slots[key] = entry
+    n
+}
+
+pub fn steps(c: *Copy, head: *Step) -> *Step {
+    var current = head
+    var out: *Step = null
+    var link = &out
+    var count = 0
+    while current != null && count < 256 && c.bytes < 48 * 1024 * 1024 {
+        let item = alloc(c.dest.mem, size_of(Step)) as *Step
+        item.root = root(c, current.root)
+        item.point = current.point
+        *link = item
+        link = &item.previous
+        current = current.previous
+        count += 1
+    }
+    out
+}
